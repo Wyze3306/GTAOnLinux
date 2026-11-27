@@ -19,6 +19,7 @@ const NVIDIA_8GB: &[(&str, &str)] = &[
     ("VICTORY_CARD_BUFFERS_MB", "512"),
     ("VICTORY_CARD_WINDOWS_MB", "512"),
     ("VICTORY_TEXTURE_ROOM_PERCENT", "85"),
+    ("VICTORY_TEXTURE_MAX_SIZE", "1024"),
     ("VICTORY_THIN", "1"),
     ("VICTORY_JOIN_PARTS", "8"),
     ("VICTORY_UPLOAD_AHEAD", "1"),
@@ -76,6 +77,7 @@ mod tests {
         }
         assert_eq!(env["VICTORY_CARD_BUFFERS_MIN_KB"], "64");
         assert_eq!(env["VICTORY_TEXTURE_ROOM_PERCENT"], "85");
+        assert_eq!(env["VICTORY_TEXTURE_MAX_SIZE"], "1024");
         assert_eq!(env["VICTORY_AMBIENT"], "0.8");
     }
 }

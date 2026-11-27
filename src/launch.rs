@@ -362,9 +362,18 @@ pub fn run(mode: Mode) -> Result<(), String> {
     ] {
         bind(&mut cmd, "--bind", src, dest);
     }
+    let mut dll_overrides = String::from(
+        "dxgi,d3d12,d3d12core,d3dcompiler_47=n;winepulse.drv,winemenubuilder.exe,winedbg.exe,mscoree,mshtml=d",
+    );
     if let Some(display) = &display {
         bind(&mut cmd, "--ro-bind", &display.socket(), "/run/player/game");
         set(&mut cmd, "WAYLAND_DISPLAY", "game");
+        if paths.wine_root.is_some() {
+            set(&mut cmd, "WINE_GRAPHICS_DRIVER", "wayland");
+            set(&mut cmd, "WINE_USE_EGL", "1");
+            set(&mut cmd, "WINE_DISABLE_FULLSCREEN_HACK", "1");
+            dll_overrides.push_str(";winewayland.drv=b");
+        }
     }
     if let Some(audio) = &audio {
         audio.configure(&mut cmd);
@@ -377,10 +386,7 @@ pub fn run(mode: Mode) -> Result<(), String> {
         ("XDG_RUNTIME_DIR", "/run/player"),
         ("WINEPREFIX", "/prefix"),
         ("WINEDEBUG", "-all"),
-        (
-            "WINEDLLOVERRIDES",
-            "dxgi,d3d12,d3d12core,d3dcompiler_47=n;winepulse.drv,winemenubuilder.exe,winedbg.exe,mscoree,mshtml=d",
-        ),
+        ("WINEDLLOVERRIDES", dll_overrides.as_str()),
         ("DXVK_CONFIG", "dxgi.hideNvidiaGpu = False"),
         ("VKD3D_CONFIG", "descriptor_heap"),
         ("VKD3D_SHADER_CACHE_PATH", "/cache"),
