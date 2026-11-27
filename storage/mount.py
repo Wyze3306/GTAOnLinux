@@ -41,6 +41,7 @@ SCATTERED_ARCHIVES = {
     "navmeshes.rpf",
     "pack/core_bvh4/core_bvh4.rpf",
 }
+TRANSPORT_RETRY_SECONDS = 360
 
 
 class RpfHeaders:
@@ -216,6 +217,8 @@ class Remote:
     def get(self, path, expected_status, headers=None, expected_range=None, progress=None):
         transfer = TransferProgress() if headers and headers.get("X-Storage-Wait") == "1" else None
         failures = 0
+        reconnect_since = None
+        reconnect_delay = 0.25
         while True:
             if not getattr(self.local, "http", None):
                 self.local.http = UnixHTTP(self.socket_path)
@@ -223,9 +226,14 @@ class Remote:
             try:
                 connection.request("GET", path, headers=headers or {})
                 response = connection.getresponse()
+                if reconnect_since is not None and response.status == 503:
+                    # A reachable receiver starts a new storage-progress window.
+                    transfer = TransferProgress()
                 if response.status != expected_status:
                     if response.status == 503 and transfer and transfer.observe(response, progress):
                         response.read()
+                        reconnect_since = None
+                        reconnect_delay = 0.25
                         time.sleep(0.5)
                         continue
                     raise OSError(f"Storage returned HTTP {response.status}")
@@ -235,6 +243,18 @@ class Remote:
             except (OSError, http.client.HTTPException) as error:
                 connection.close()
                 self.local.http = None
+                if transfer and isinstance(
+                    error, (ConnectionError, FileNotFoundError, TimeoutError, http.client.IncompleteRead)
+                ):
+                    now = time.monotonic()
+                    if reconnect_since is None:
+                        reconnect_since = now
+                    left = TRANSPORT_RETRY_SECONDS - (now - reconnect_since)
+                    if left <= 0:
+                        raise StorageStalled("The verified storage connection did not recover") from error
+                    time.sleep(min(left, reconnect_delay))
+                    reconnect_delay = min(2.0, 2 * reconnect_delay)
+                    continue
                 failures += 1
                 if failures >= 2 or isinstance(error, StorageStalled):
                     raise

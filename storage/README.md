@@ -43,6 +43,8 @@ Re-run the same start command after a reboot or disconnection. It starts missing
 
 The projection runs 24 FUSE workers so file lookups can proceed during parallel game reads. At most four speculative requests from the mount can wait on the remote range service at once.
 
+Foreground reads retry for up to six minutes while the SSH socket is missing, disconnected or being replaced. The mount opens a fresh connection and checks the returned byte range before using it. An invalid HTTP response or byte range still fails the read.
+
 ```sh
 ./storage/start.sh "$SERVER" "$REMOTE_STORE" "$MOUNT"
 journalctl --user -u gtaonlinux-piece-mount -u gtaonlinux-piece-warm -n 30

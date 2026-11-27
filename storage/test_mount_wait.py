@@ -16,6 +16,57 @@ from block_cache import BlockCache
 from mount import BLOCK_SIZE, Remote, RpfHeaders, StorageStalled, TransferProgress, VerifiedMount
 
 
+class TransportRecoveryTest(unittest.TestCase):
+    def test_foreground_read_survives_a_recreated_socket(self):
+        class Source(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(206)
+                self.send_header("Content-Range", "bytes 0-3/8")
+                self.send_header("Content-Length", "4")
+                self.end_headers()
+                self.wfile.write(b"data")
+
+            def log_message(self, *args):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "server.sock"
+            # The old socket remains on disk after SSH exits.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as old:
+                old.bind(str(path))
+            remote = Remote(str(path))
+            self.addCleanup(lambda: getattr(remote.local, "http", None) and remote.local.http.close())
+            attempts = []
+            service = thread = None
+
+            def reconnect(delay):
+                nonlocal service, thread
+                attempts.append(delay)
+                if len(attempts) == 3:
+                    path.unlink()
+                    service = socketserver.UnixStreamServer(str(path), Source)
+                    thread = threading.Thread(target=service.serve_forever, kwargs={"poll_interval": 0.01})
+                    thread.start()
+
+            try:
+                with patch("mount.time.sleep", side_effect=reconnect):
+                    data = remote.get("/file/3", 206, {"X-Storage-Wait": "1"}, "bytes 0-3/8")
+                self.assertEqual(data, b"data")
+                self.assertEqual(attempts, [0.25, 0.5, 1.0])
+            finally:
+                if service is not None:
+                    service.shutdown()
+                    thread.join()
+                    service.server_close()
+
+    def test_offline_foreground_read_has_a_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            remote = Remote(str(Path(directory) / "missing.sock"))
+            with patch("mount.TRANSPORT_RETRY_SECONDS", 0):
+                with self.assertRaisesRegex(StorageStalled, "connection did not recover"):
+                    remote.get("/file/3", 206, {"X-Storage-Wait": "1"})
+
+
 class TableHeaderTest(unittest.TestCase):
     def test_verified_first_page_is_readable_while_the_next_piece_is_missing(self):
         first = bytes(range(256)) * 16
