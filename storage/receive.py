@@ -61,6 +61,8 @@ for idx in range(fs.num_files()):
         priorities.append(4)
 if not any(priorities):
     raise ValueError('The Game directory is missing')
+selected = [i for i, priority in enumerate(priorities) if priority]
+selected_bytes = sum(fs.file_size(i) for i in selected)
 params.file_priorities = priorities
 # A checkpoint also stores independent piece priorities. Rebuild those from
 # this run's file policy, retaining the verified pieces in the resume data.
@@ -130,18 +132,21 @@ while not stopping:
     status = handle.status()
     if not transfer_paused and status.state == lt.torrent_status.downloading:
         reader.prefetch_heads()
+    # Piece granularity counts only bytes from completed pieces inside each file.
+    # The torrent status can also count partial pieces and adjoining excluded files.
     progress = handle.file_progress(1)
-    finished = [name for i,name in enumerate(names) if priorities[i] and progress[i] == fs.file_size(i)]
-    complete = len(finished) == sum(x > 0 for x in priorities)
-    stats = dict(state=str(status.state), wanted=status.total_wanted, verified=status.total_wanted_done,
+    verified = sum(progress[i] for i in selected)
+    finished = [names[i] for i in selected if progress[i] == fs.file_size(i)]
+    complete = len(finished) == len(selected)
+    stats = dict(state=str(status.state), wanted=selected_bytes, verified=verified,
                  received=status.total_payload_download, uploaded=status.total_payload_upload,
                  bytes_per_sec=status.download_payload_rate, peers=status.num_peers, seeds=status.num_seeds,
                  trackers=len(params.trackers), complete=complete, finished=finished, timestamp=int(time.time()),
                  request_timeout_seconds=request_timeout, audio_ahead_pieces=audio_ahead, audio_window=reader.window_status(),
                  failed_bytes=status.total_failed_bytes, redundant_bytes=status.total_redundant_bytes,
-                 waiting_pieces=reader.update_progress(status.total_wanted_done))
-    stats["files"] = {name: {"verified": progress[i], "size": fs.file_size(i), "priority": priorities[i]}
-                      for i, name in enumerate(names) if priorities[i]}
+                 waiting_pieces=reader.update_progress(verified))
+    stats["files"] = {names[i]: {"verified": progress[i], "size": fs.file_size(i), "priority": priorities[i]}
+                      for i in selected}
     atomic(report/'progress.json', json.dumps(stats, indent=2).encode())
     if status.errc.value():
         raise RuntimeError(status.errc.message())
