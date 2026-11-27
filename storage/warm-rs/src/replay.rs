@@ -1,12 +1,12 @@
-use crate::trace::{BLOCK, Rows};
+#[path = "block.rs"]
+mod block;
+
+use crate::trace::Rows;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{self, BufReader, Read},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{FileExt, MetadataExt},
-    },
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
@@ -115,22 +115,11 @@ pub fn run(root: &Path, trace: Option<&Path>) -> io::Result<()> {
     thread::scope(|scope| {
         for _ in 0..3 {
             scope.spawn(|| {
-                let mut buf = vec![0; BLOCK as usize];
+                let mut buf = block::Buffer::new();
                 while let Some((name, offset)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let now = Instant::now();
-                    let read = (|| -> io::Result<usize> {
-                        let f = File::open(root.join(name))?;
-                        // Keep the kernel from turning a sparse replay into a sequential FUSE scan.
-                        let result = unsafe {
-                            libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM)
-                        };
-                        if result != 0 {
-                            return Err(io::Error::from_raw_os_error(result));
-                        }
-                        let goal = f.metadata()?.len().saturating_sub(*offset).min(BLOCK) as usize;
-                        f.read_exact_at(&mut buf[..goal], *offset)?;
-                        Ok(goal)
-                    })();
+                    let read = block::WarmFile::open(&root.join(name), libc::O_DIRECT)
+                        .and_then(|file| file.read(&mut buf, *offset));
                     match read {
                         Ok(n) => println!(
                             "{} {offset} {n} bytes {:.2} s",
@@ -156,6 +145,7 @@ pub fn run(root: &Path, trace: Option<&Path>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trace::BLOCK;
     use std::io::{BufWriter, Write};
 
     #[test]

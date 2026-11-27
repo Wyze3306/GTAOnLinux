@@ -69,6 +69,10 @@ struct TitleThread {
 }
 
 impl TitleThread {
+    fn task(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/{}/task/{}", self.pid, self.tid))
+    }
+
     fn find(group: &Path) -> Option<Self> {
         let procs = Path::new("/sys/fs/cgroup")
             .join(group.strip_prefix("/").ok()?)
@@ -113,7 +117,7 @@ impl TitleThread {
     }
 
     fn read(&self, scope: &Freezer) -> Option<ArchiveRead> {
-        let task = PathBuf::from(format!("/proc/{}/task/{}", self.pid, self.tid));
+        let task = self.task();
         let (name, start, blocked) = task_stat(&task)?;
         if !blocked || name != "title-main" || start != self.start || !scope.contains(self.tid) {
             return None;
@@ -215,13 +219,21 @@ impl Probe {
             self.candidate = None;
             return Ok(false);
         }
-        if self.title.is_none()
-            && self
-                .last_scan
-                .is_none_or(|at| now.duration_since(at) >= Duration::from_millis(300))
+        if self
+            .last_scan
+            .is_none_or(|at| now.duration_since(at) >= Duration::from_millis(300))
         {
             self.last_scan = Some(now);
-            self.title = TitleThread::find(&scope.group);
+            let live = self.title.as_ref().is_some_and(|t| {
+                scope.contains(t.tid)
+                    && task_stat(&t.task())
+                        .is_some_and(|(name, start, _)| name == "title-main" && start == t.start)
+            });
+            if !live {
+                self.title = TitleThread::find(&scope.group);
+                self.candidate = None;
+                self.attempted = None;
+            }
         }
         let read = self.title.as_ref().and_then(|title| title.read(scope));
         self.observe(read, now, log)
@@ -241,6 +253,7 @@ impl Probe {
         if self.attempted.as_ref() == Some(&read) {
             return Ok(false);
         }
+        self.attempted = None;
         if !self
             .candidate
             .as_ref()

@@ -1,16 +1,16 @@
+#[path = "../../storage/warm-rs/src/block.rs"]
+mod block;
+
 use std::collections::BTreeSet;
 use std::env;
-use std::fs::File;
 use std::io::{self, BufRead, Read};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
 
 const ALIGN: usize = 4096;
 const MARKER: &[u8] = b"9FPR";
-const BLOCK: usize = 1 << 20;
+const BLOCK: usize = block::SIZE;
 
 fn inspect(bytes: &[u8], start: u64) -> Vec<u64> {
     let padding = (ALIGN - (start % ALIGN as u64) as usize) % ALIGN;
@@ -38,28 +38,27 @@ fn scan(start: u64) -> io::Result<()> {
 }
 
 fn warm(path: &Path) -> io::Result<()> {
-    let file = File::open(path)?;
-    let size = file.metadata()?.len();
+    // Linux x86 and ARM use different flags for O_DIRECT. Other hosts keep
+    // the buffered file reader; scanning stdin is independent of this choice.
+    let direct = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86" | "x86_64" | "riscv64" | "loongarch64" | "s390x") => 0x4000,
+        ("linux", "arm" | "aarch64") => 0x10000,
+        _ => 0,
+    };
+    let file = block::WarmFile::open(path, direct)?;
     let mut blocks = BTreeSet::new();
     for line in io::stdin().lock().lines() {
         let offset: u64 = line?.parse().map_err(io::Error::other)?;
-        if offset >= size {
+        if offset >= file.size {
             return Err(io::Error::other("header offset outside the archive"));
         }
         blocks.insert(offset / BLOCK as u64 * BLOCK as u64);
     }
-    unsafe extern "C" {
-        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
-    }
-    // SAFETY: This Linux file descriptor stays live until both workers exit.
-    // POSIX_FADV_RANDOM (1) stops the kernel reading beyond each requested block.
-    unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, 1) };
     let blocks: Vec<_> = blocks.into_iter().collect();
     let read = |lane: usize| -> io::Result<()> {
-        let mut bytes = vec![0; BLOCK];
+        let mut bytes = block::Buffer::new();
         for &offset in blocks.iter().skip(lane).step_by(2) {
-            let count = (size - offset).min(BLOCK as u64) as usize;
-            file.read_exact_at(&mut bytes[..count], offset)?;
+            file.read(&mut bytes, offset)?;
         }
         Ok(())
     };
