@@ -1,8 +1,13 @@
 #!/bin/sh
 set -eu
 
+variant=
+if [ "${1:-}" = --geometry-1315 ]; then
+    variant=geometry-1315-v2
+    shift
+fi
 if [ "$#" -ne 2 ]; then
-    echo "Usage: build-native-shaders WORK_DIRECTORY INSTALL_DIRECTORY" >&2
+    echo "Usage: build-native-shaders [--geometry-1315] WORK_DIRECTORY INSTALL_DIRECTORY" >&2
     exit 2
 fi
 
@@ -13,31 +18,48 @@ test "${#revision}" -eq 40 && test -n "$toolchain"
 mkdir -p -- "$1" "$2"
 work=$(realpath -- "$1")
 install_dir=$(realpath -- "$2")
-stage="$work/native-shaders-$revision"
-mkdir -p -- "$stage"
+if [ -n "$variant" ]; then
+    stage="$work/$variant/native-shaders"
+    install_dir="$install_dir/$variant"
+    source_id="$revision+$variant"
+    if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+        target_dir="$CARGO_TARGET_DIR/$variant"
+    else
+        target_dir="$work/$variant/target-native"
+    fi
+else
+    stage="$work/native-shaders-$revision"
+    source_id="$revision"
+    target_dir=${CARGO_TARGET_DIR:-"$work/target-native-shaders-$revision"}
+fi
+mkdir -p -- "$stage" "$install_dir"
 exec 9>"$stage/build.lock"
 flock 9
 
-checkout=${ANYXBOXX_SOURCE:-"$work/AnyXboxX-$revision"}
-if [ ! -d "$checkout" ] && [ -z "${ANYXBOXX_SOURCE:-}" ]; then
-    git init -q "$checkout"
-    git -C "$checkout" remote add origin https://github.com/LooperSalty/AnyXboxX.git
-fi
-if [ -z "${ANYXBOXX_SOURCE:-}" ] && ! git -C "$checkout" rev-parse --verify -q HEAD >/dev/null; then
-    git -C "$checkout" fetch --depth 1 origin "$revision"
-    git -C "$checkout" checkout --detach FETCH_HEAD
-fi
-if [ "$(git -C "$checkout" rev-parse HEAD)" != "$revision" ] ||
-   [ -n "$(git --no-optional-locks -C "$checkout" status --porcelain -- third_party/victory)" ]; then
-    echo "Expected an unchanged checkout of the build-runtime revision." >&2
-    exit 1
+if [ -n "$variant" ]; then
+    checkout=$("$project/patches/prepare-geometry-1315" "$work" "$revision")
+else
+    checkout=${ANYXBOXX_SOURCE:-"$work/AnyXboxX-$revision"}
+    if [ ! -d "$checkout" ] && [ -z "${ANYXBOXX_SOURCE:-}" ]; then
+        git init -q "$checkout"
+        git -C "$checkout" remote add origin https://github.com/LooperSalty/AnyXboxX.git
+    fi
+    if [ -z "${ANYXBOXX_SOURCE:-}" ] && ! git -C "$checkout" rev-parse --verify -q HEAD >/dev/null; then
+        git -C "$checkout" fetch --depth 1 origin "$revision"
+        git -C "$checkout" checkout --detach FETCH_HEAD
+    fi
+    if [ "$(git -C "$checkout" rev-parse HEAD)" != "$revision" ] ||
+       [ -n "$(git --no-optional-locks -C "$checkout" status --porcelain -- third_party/victory)" ]; then
+        echo "Expected an unchanged checkout of the build-runtime revision." >&2
+        exit 1
+    fi
 fi
 
 upstream=$(realpath -- "$checkout/third_party/victory")
 python3 "$project/native-shaders/prepare.py" "$upstream" "$stage"
 export VICTORY_GPU_DIRECTORY="$upstream/crates/victory-gpu"
-export GTA_NATIVE_REVISION="$revision"
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$work/target-native-shaders-$revision"}
+export GTA_NATIVE_REVISION="$source_id"
+export CARGO_TARGET_DIR="$target_dir"
 profile=${GTA_NATIVE_BUILD_PROFILE:-release}
 case "$profile" in
     release) output_profile=release ;;
