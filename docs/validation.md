@@ -63,4 +63,6 @@ On a real run, the old ALSA FIFO serialized audio clients and left more than 500
 
 The tested vkd3d-proton 3.2.0 build `cae8353ed` from GE-Proton11-14 opened the RTX 4060 with driver 550.163.01. It reported Direct3D feature level 12_0, shader model 6.6 and mesh shader tier 1. The geometry-enabled runtime created the three compute pipelines named in the upstream loading report. This check exercised pipeline creation. [Upstream loading report](https://github.com/Marvisak/VIctory/issues/144)
 
+At 22:20 local time the running Series S session displayed the account picker, then played the animated introduction after an A press. The live Weston window subsequently displayed the navigation, subtitle, brightness and notice screens, which responded to the keyboard controller. The remote receiver served the required movie ranges as verified pieces. After the notice screen the title started reading animation, navigation and level archives. A separate offline replay checked all 1,065 recorded BVH reads of at most 16 KiB, covering 1,069 distinct pages. All page digests matched and the mount requested zero bytes of game data from the server.
+
 The 16.667 ms setting was accepted by the title's clock. No gameplay frame rate was recorded in these runs.
