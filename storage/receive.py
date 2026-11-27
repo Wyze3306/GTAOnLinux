@@ -143,6 +143,7 @@ while not stopping:
                  bytes_per_sec=status.download_payload_rate, peers=status.num_peers, seeds=status.num_seeds,
                  trackers=len(params.trackers), complete=complete, finished=finished, timestamp=int(time.time()),
                  request_timeout_seconds=request_timeout, audio_ahead_pieces=audio_ahead, audio_window=reader.window_status(),
+                 bvh_window=reader.window_status(bvh=True),
                  failed_bytes=status.total_failed_bytes, redundant_bytes=status.total_redundant_bytes,
                  waiting_pieces=reader.update_progress(verified))
     stats["files"] = {names[i]: {"verified": progress[i], "size": fs.file_size(i), "priority": priorities[i]}

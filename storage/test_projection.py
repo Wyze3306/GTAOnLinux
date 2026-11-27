@@ -140,6 +140,70 @@ class ProjectionTest(unittest.TestCase):
         window.fill()
         self.assertFalse(window.active)
 
+    def test_bvh_promotes_two_successors_and_keeps_caught_requests_critical(self):
+        piece = 65536
+        content = bytes(range(256)) * (piece * 9 // 256)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = "fixture/Game/pack/core_bvh4/core_bvh4.rpf"
+            info = lt.torrent_info(lt.bdecode(make_torrent(root / "seed", [(path, content)], piece)))
+            priorities, deadlines, resets = [], [], []
+            handle = SimpleNamespace(have_piece=lambda number: False,
+                                     piece_priority=lambda n, value: priorities.append((n, value)),
+                                     set_piece_deadline=lambda n, delay: deadlines.append((n, delay)),
+                                     reset_piece_deadline=resets.append)
+            reader = piece_server.PieceServer(handle, info, root, Path("fixture/Game"), base_priorities=[4] * 9)
+            window = reader.windows[0]
+            self.assertEqual(json.loads(reader.identity)["managed_lookahead_files"], [0])
+
+            def wait_for(number, foreground):
+                until = time.monotonic() + 2
+                while time.monotonic() < until:
+                    with reader.lock:
+                        request = reader.pending.get(number)
+                        if request and (request.foreground if foreground else request.speculative):
+                            return
+                    time.sleep(.005)
+                self.fail("Expected the requested piece to enter the scheduler")
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                try:
+                    reader.cache[8] = content[-piece:]
+                    reader.read(0, 8 * piece, 8 * piece + 4095)
+                    self.assertIsNone(window.anchor)
+                    reader.cache[0] = content[:piece]
+                    reader.read(0, 0, 4095, background=True)
+                    self.assertIsNone(window.anchor)
+                    reader.read(0, 0, 4095)
+                    self.assertEqual(set(window.active), {1, 2})
+
+                    # An older warmer can request other positions. Only the
+                    # receiver window chooses purely speculative promotions.
+                    extra = pool.submit(reader.read, 0, 7 * piece, 7 * piece, True)
+                    wait_for(7, False)
+                    self.assertNotIn((7, 7), priorities)
+                    first = pool.submit(reader.read, 0, piece, piece + 4095)
+                    wait_for(1, True)
+                    second = pool.submit(reader.read, 0, 2 * piece, 2 * piece + 4095)
+                    wait_for(2, True)
+                    self.assertEqual(reader.window_status(bvh=True)["promoted"], [3, 4])
+                    self.assertEqual(deadlines, [(1, 0), (2, 0)])
+                    self.assertEqual(set(priorities), {(1, 7), (2, 7), (3, 7), (4, 7)})
+                    self.assertFalse(resets)
+                    trailing = pool.submit(reader.read, 0, 3 * piece, 3 * piece, True)
+                    wait_for(3, False)
+                    reader.cache[6] = content[6 * piece:7 * piece]
+                    reader.read(0, 6 * piece, 6 * piece + 4095)
+                    self.assertIn((3, 4), priorities)
+                    self.assertNotIn((1, 4), priorities)
+                    self.assertNotIn((2, 4), priorities)
+                    self.assertFalse(resets)
+                finally:
+                    reader.close()
+                for future in (extra, first, second, trailing):
+                    with self.assertRaisesRegex(OSError, "Transfer stopped"):
+                        future.result(timeout=1)
+
     def test_sparse_or_corrupt_piece_never_reaches_reader(self):
         # A verified-once file can subsequently supply a sparse read or be
         # modified. Exercise the separate digest check on the delivery path.
@@ -173,7 +237,7 @@ class ProjectionTest(unittest.TestCase):
         reader = piece_server.PieceServer.__new__(piece_server.PieceServer)
         reader.lock = threading.Lock()
         reader.pending, reader.cache, reader.closed = {}, OrderedDict(), False
-        reader.active_heads, reader.audio_window, reader.verified = set(), None, 0
+        reader.active_heads, reader.windows, reader.verified = set(), {}, 0
         reader.base_priorities = None
         reader.info = SimpleNamespace(piece_size=lambda _: len(good), hash_for_piece=lambda _: sha1(good).digest())
         calls = []

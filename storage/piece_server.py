@@ -37,6 +37,7 @@ class PendingPiece:
         self.original_priority = priority
         self.foreground = 0
         self.speculative = 0
+        self.background_priority = False
         self.critical = False
         self.resume_until = 0
         self.started = time.monotonic()
@@ -97,8 +98,9 @@ class PieceServer:
         self.base_priorities = base_priorities
         self.closed = False
         self.files = {}
+        self.windows = {}
         self.audio_index = None
-        self.audio_window = None
+        self.bvh_index = None
         entries = []
         storage = info.files()
         for index in range(storage.num_files()):
@@ -115,10 +117,16 @@ class PieceServer:
             if audio_ahead and size and relative.as_posix() == "audio.rpf":
                 last = (storage.file_offset(index) + size - 1) // info.piece_length()
                 self.audio_index = index
-                self.audio_window = PieceWindow(handle, last, audio_ahead, base_priorities=base_priorities)
+                self.windows[index] = PieceWindow(handle, last, audio_ahead, base_priorities=base_priorities)
+            if size and relative.as_posix() == "pack/core_bvh4/core_bvh4.rpf":
+                last = (storage.file_offset(index) + size - 1) // info.piece_length()
+                self.bvh_index = index
+                self.windows[index] = PieceWindow(handle, last, 3, slots=2, base_priorities=base_priorities)
         self.manifest = json.dumps(entries).encode()
         content_id = str(info.info_hashes().v1)
-        self.identity = json.dumps({"id": content_id, "piece_length": info.piece_length(), "files": entries}).encode()
+        managed = [self.bvh_index] if self.bvh_index is not None else []
+        self.identity = json.dumps({"id": content_id, "piece_length": info.piece_length(), "files": entries,
+                                    "managed_lookahead_files": managed}).encode()
         # Three background pieces leave room for immediately needed reads.
         preferred = ("packs.rpf", "movies.rpf", "anim.rpf", "data.rpf", "levels.rpf", "navmeshes.rpf",
                      "appdata0.rpf", "common.rpf", "shaders.rpf")
@@ -146,8 +154,8 @@ class PieceServer:
 
     def prefetch_heads(self):
         with self.lock:
-            if self.audio_window:
-                self.audio_window.fill()
+            for window in self.windows.values():
+                window.fill()
             self.active_heads = {p for p in self.active_heads if not self.handle.have_piece(p)}
             while self.heads and len(self.active_heads) < 3:
                 piece = self.heads.popleft()
@@ -164,8 +172,8 @@ class PieceServer:
             if request.critical:
                 # Libtorrent resets the priority to 1 when removing a deadline.
                 self.handle.reset_piece_deadline(index)
-            in_window = self.audio_window and index in self.audio_window.active
-            keep_high = request.speculative or index in self.active_heads or in_window
+            in_window = any(index in window.active for window in self.windows.values())
+            keep_high = (request.speculative and request.background_priority) or index in self.active_heads or in_window
             self.handle.piece_priority(index, 7 if keep_high else request.original_priority)
         request.critical = False
         if not request.speculative:
@@ -202,11 +210,19 @@ class PieceServer:
                                      advertised_copies=copies[index] if index < len(copies) else None)
         return result
 
-    def window_status(self):
+    def window_status(self, *, bvh=False):
         with self.lock:
-            return self.audio_window.report() if self.audio_window else None
+            window = self.windows.get(self.bvh_index if bvh else self.audio_index)
+            return window.report() if window else None
 
-    def piece(self, index, background=False, audio=False, *, deadline=None, heartbeat=False):
+    def advance_window(self, window, index):
+        # Keep real deadlines and independently promoted reads when the band
+        # advances. A managed background reader alone cannot pin an old slot.
+        pinned = {i for i, r in self.pending.items()
+                  if r.critical or r.foreground or (r.speculative and r.background_priority)}
+        window.move(index, pinned | self.active_heads)
+
+    def piece(self, index, background=False, window=None, *, deadline=None, heartbeat=False, promote_background=True):
         if deadline is None:
             deadline = time.monotonic() + READ_TIMEOUT
         with self.lock:
@@ -214,23 +230,28 @@ class PieceServer:
                 raise OSError("Transfer stopped")
             if index in self.cache:
                 self.cache.move_to_end(index)
-                if audio and not background:
-                    self.audio_window.move(index, self.pending.keys() | self.active_heads)
+                if window is not None and not background:
+                    self.advance_window(window, index)
                 return self.cache[index]
             request = self.pending.get(index)
             available = self.handle.have_piece(index)
             if request is None:
                 priority = (self.base_priorities[index] if self.base_priorities is not None
                             else self.handle.piece_priority(index))
-                if self.base_priorities is None and self.audio_window and index in self.audio_window.active:
-                    priority = self.audio_window.active[index]
+                if self.base_priorities is None:
+                    for candidate in self.windows.values():
+                        if index in candidate.active:
+                            priority = candidate.active[index]
+                            break
                 request = self.pending[index] = PendingPiece(priority)
                 if available:
                     self.handle.read_piece(index)
-                elif background:
-                    self.handle.piece_priority(index, 7)
             if background:
                 request.speculative += 1
+                if promote_background and not request.background_priority:
+                    request.background_priority = True
+                    if not available and not request.critical:
+                        self.handle.piece_priority(index, 7)
             else:
                 request.foreground += 1
                 if not available and not request.critical:
@@ -238,8 +259,8 @@ class PieceServer:
                     # alert flag also avoids a spurious disk error on cancellation.
                     self.handle.set_piece_deadline(index, 0)
                     request.critical = True
-                if audio:
-                    self.audio_window.move(index, self.pending.keys() | self.active_heads)
+                if window is not None:
+                    self.advance_window(window, index)
         try:
             while True:
                 remaining = deadline - time.monotonic()
@@ -302,12 +323,18 @@ class PieceServer:
     def read(self, index, start, end, background=False, heartbeat=False):
         base, _ = self.files[index]
         piece_size = self.info.piece_length()
+        window = self.windows.get(index)
+        if index == self.bvh_index and (start % 4096 or end - start >= 16384
+                                       or (base + end) // piece_size >= window.last_piece):
+            # Opening the archive probes its footer before the forward BVH scan.
+            window = None
         deadline = time.monotonic() + (HEARTBEAT_TIMEOUT if heartbeat and not background else READ_TIMEOUT)
         position = base + start
         parts = []
         while position <= base + end:
             number, offset = divmod(position, piece_size)
-            data = self.piece(number, background, index == self.audio_index, deadline=deadline, heartbeat=heartbeat)
+            data = self.piece(number, background, window, deadline=deadline, heartbeat=heartbeat,
+                              promote_background=index != self.bvh_index)
             length = min(len(data) - offset, base + end + 1 - position)
             parts.append(data[offset:offset + length])
             position += length

@@ -14,6 +14,8 @@ use std::{
 struct Manifest {
     files: Vec<(u32, String, u64)>,
     piece_length: Option<u64>,
+    #[serde(default)]
+    managed_lookahead_files: Vec<u32>,
 }
 
 type Key = (u32, u64);
@@ -116,6 +118,7 @@ pub fn run(socket: &Path, path: &Path, fallback: Option<u64>) -> io::Result<()> 
     let files: HashMap<_, _> = manifest
         .files
         .into_iter()
+        .filter(|(index, _, _)| !manifest.managed_lookahead_files.contains(index))
         .map(|(index, name, size)| (name, (index, size)))
         .collect();
     let mut reader = BufReader::new(open_trace(path)?);
