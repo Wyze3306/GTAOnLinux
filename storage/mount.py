@@ -35,6 +35,14 @@ class StorageStalled(OSError):
     pass
 
 
+SCATTERED_ARCHIVES = {
+    "anim.rpf",
+    "levels.rpf",
+    "navmeshes.rpf",
+    "pack/core_bvh4/core_bvh4.rpf",
+}
+
+
 class RpfHeaders:
     """Keep verified archive pages and TTDB headers in bounded RAM."""
 
@@ -81,8 +89,8 @@ class RpfHeaders:
     def narrow(self, index, start, end):
         if self.table_header(index, start, end):
             return True
-        # The engine probes aligned records in the BVH archive. The FUSE
-        # kernel rounds each observed probe to one through four pages.
+        # The engine probes aligned records during archive initialization.
+        # FUSE rounds the observed probes to one through four pages.
         return (index in self.scatter and start >= 0 and start % self.PAGE == 0
                 and 0 < end - start <= 4 * self.PAGE
                 and start // BLOCK_SIZE == (end - 1) // BLOCK_SIZE)
@@ -318,7 +326,7 @@ class VerifiedMount(llfuse.Operations):
             self.names[index] = name
             if path.suffix.lower() == ".rpf":
                 remote.headers.archives.add(index)
-                if path.as_posix().lower() == "pack/core_bvh4/core_bvh4.rpf":
+                if path.as_posix().lower() in SCATTERED_ARCHIVES:
                     remote.headers.scatter.add(index)
             elif path.suffix.lower() == ".ttpf" and "ttdb" in path.parts:
                 remote.headers.tables.add(index)

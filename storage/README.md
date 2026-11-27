@@ -99,11 +99,11 @@ The mount also keeps up to 32 MiB of verified archive directory pages in RAM. Re
 
 Small reads in the first 32 KiB of a TTDB table use the verified bytes that the title actually requested. An existing local block can satisfy them. A cold table header can therefore arrive as soon as its own torrent piece is complete, even when the remainder of the first MiB extends into a missing piece. Complete header pages share the bounded memory cache.
 
-The title also probes aligned records throughout `pack/core_bvh4/core_bvh4.rpf`. For this archive, a page-aligned read of up to 16 KiB inside one cache block uses its exact verified range. Repeated probes reuse the same page cache, and an existing verified block supplies any pages it contains.
+During startup the title probes aligned records in `pack/core_bvh4/core_bvh4.rpf`, `anim.rpf`, `navmeshes.rpf` and `levels.rpf`. For these archives, a page-aligned read of up to 16 KiB inside one cache block uses its exact verified range. Repeated probes reuse the same page cache, and an existing verified block supplies any pages it contains.
 
 The receiver follows these foreground probes and raises the ordinary priority of up to two missing pieces within the next three physical pieces. The initial footer read leaves the cursor in place. Once a real read catches a prepared piece, that read keeps its deadline and the window can prepare another piece. `progress.json` reports the cursor and outstanding promotions in `bvh_window`. The local Rust worker skips archives with receiver-managed lookahead. Older workers can still read verified ranges without extending the window.
 
-With `STORAGE_CACHE` enabled, small reads of BVH records and TTDB headers also save complete 4 KiB pages on disk. The final page of a file uses its actual length. Pages and 1 MiB blocks have separate names under the same torrent identity, share the `STORAGE_CACHE_BYTES` limit and use the same writer lock. After remounting, the first disk read checks the record's length and SHA-256. A corrupt page is discarded and its range is fetched from verified storage.
+With `STORAGE_CACHE` enabled, these archive probes and small reads of TTDB headers also save complete 4 KiB pages on disk. The final page of a file uses its actual length. Pages and 1 MiB blocks have separate names under the same torrent identity, share the `STORAGE_CACHE_BYTES` limit and use the same writer lock. After remounting, the first disk read checks the record's length and SHA-256. A corrupt page is discarded and its range is fetched from verified storage.
 
 ```sh
 cargo build --release --bin rpf-headers

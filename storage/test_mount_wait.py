@@ -130,11 +130,14 @@ class RpfHeaderTest(unittest.TestCase):
         self.assertEqual(cache.read(1, 2 * page, 2 * page + 4), b"9FPR")
 
 
-class BvhPageTest(unittest.TestCase):
+class ScatteredPageTest(unittest.TestCase):
     def test_only_recognized_aligned_probes_fetch_an_exact_page(self):
         remote = Remote("/unused")
         manifest = {"files": [[5, "pack/core_bvh4/core_bvh4.rpf", 3 * BLOCK_SIZE],
-                              [6, "other/core_bvh4.rpf", 3 * BLOCK_SIZE]]}
+                              [6, "other/core_bvh4.rpf", 3 * BLOCK_SIZE],
+                              [7, "anim.rpf", 3 * BLOCK_SIZE],
+                              [8, "navmeshes.rpf", 3 * BLOCK_SIZE],
+                              [9, "levels.rpf", 3 * BLOCK_SIZE]]}
         remote.get = Mock(return_value=json.dumps(manifest).encode())
         VerifiedMount(remote)
         page = remote.headers.PAGE
@@ -146,12 +149,17 @@ class BvhPageTest(unittest.TestCase):
         self.assertIsNone(remote.header(5, BLOCK_SIZE - page, BLOCK_SIZE + page, size))
         data = b"probe" + bytes(page - 5)
         remote.get = Mock(return_value=data)
-        self.assertEqual(remote.header(5, start, start + page, size), data)
         interval = f"{start}-{start + page - 1}"
-        remote.get.assert_called_once_with("/file/5", 206, {"Range": f"bytes={interval}", "X-Read-Ahead": "1"},
-                                           f"bytes {interval}/{size}", None)
-        self.assertEqual(remote.header(5, start + 2, start + 5, size), b"obe")
-        self.assertEqual(remote.get.call_count, 1)
+        for index in (5, 7, 8, 9):
+            with self.subTest(index=index):
+                remote.get.reset_mock()
+                self.assertEqual(remote.header(index, start, start + page, size), data)
+                remote.get.assert_called_once_with(
+                    f"/file/{index}", 206, {"Range": f"bytes={interval}", "X-Read-Ahead": "1"},
+                    f"bytes {interval}/{size}", None,
+                )
+                self.assertEqual(remote.header(index, start + 2, start + 5, size), b"obe")
+                self.assertEqual(remote.get.call_count, 1)
 
     def test_verified_whole_block_already_contains_scattered_probes(self):
         remote = Remote("/unused")
