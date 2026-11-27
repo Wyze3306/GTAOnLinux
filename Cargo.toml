@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
+default-run = "gtaonlinux"
 description = "An isolated Linux launcher for the Xbox Series build of GTA VI"
 
 [dependencies]

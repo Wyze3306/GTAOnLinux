@@ -61,6 +61,8 @@ gtaonlinux measure /path/to/session/output/frametime.csv FIRST_PRESENT LAST_PRES
 
 Use a visually confirmed gameplay interval. Present numbers start at 1. Each CSV row covers a group of presents. The measurement reports the number of images, total duration, weighted mean FPS and the worst recorded interval. The tool reports the valid boundaries if a selection splits a row. The upstream CSV does not retain every individual frame time.
 
+During an `--auto-start` test, the runtime also accepts input in `output/input.txt` in the session directory. Each line contains a key and a hold duration in seconds, such as `W 1.0` or `Esc 0.2`. Write a temporary file in that directory and rename it to `input.txt` to submit the complete input. Take captures before and after the input to verify that the game responds.
+
 ## Sources
 
 The runtime is built separately from [AnyXboxX at the tested revision](https://github.com/LooperSalty/AnyXboxX/tree/a4453083ad6563ca50efcefead1eaa7a2aaaa12b/third_party/victory). The project inherits its loader and shader translation from [VIctory](https://github.com/Marvisak/VIctory). [Rea](https://github.com/morluto/rea) can independently inspect the title's PE imports offline.

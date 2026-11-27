@@ -251,6 +251,7 @@ pub fn run(mode: Mode) -> Result<(), String> {
         }
     ) {
         set(&mut cmd, "VICTORY_AUTO_A", "150");
+        set(&mut cmd, "VICTORY_KEYS_FILE", r"Z:\run-output\input.txt");
     }
     let series_s = matches!(mode, Mode::Play { series_s: true, .. });
     if series_s {
