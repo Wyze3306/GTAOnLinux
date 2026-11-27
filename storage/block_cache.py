@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import threading
 
@@ -24,12 +25,24 @@ class BlockCache:
         self.lock = threading.Lock()
         self.entries = OrderedDict()
         self.bytes = 0
-        for path in self.root.glob("writing-*.tmp"):
-            path.unlink()
-        paths = (p for p in self.root.glob("*.blk") if re.fullmatch(r"[0-9a-f]{40}-\d+-\d+\.blk", p.name))
-        for path in sorted(paths, key=lambda p: p.stat().st_mtime_ns):
-            size = path.stat().st_size
-            self.entries[path.name] = size
+        blocks = []
+        block_name = re.compile(r"[0-9a-f]{40}-[0-9]+-[0-9]+\.blk")
+        with os.scandir(self.root) as directory:
+            for entry in directory:
+                if entry.name.startswith("writing-") and entry.name.endswith(".tmp"):
+                    Path(entry.path).unlink(missing_ok=True)
+                elif block_name.fullmatch(entry.name):
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISREG(info.st_mode):
+                        blocks.append((info.st_mtime_ns, entry.name, info.st_size))
+        # A seek per metadata lookup is expensive on USB disks. Reuse each
+        # entry's single stat result for both eviction order and byte accounting.
+        blocks.sort(key=lambda entry: entry[0])
+        for _, name, size in blocks:
+            self.entries[name] = size
             self.bytes += size
         self.trim(0)
 

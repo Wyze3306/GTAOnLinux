@@ -7,7 +7,36 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from mount import Remote, StorageStalled, TransferProgress
+from mount import Remote, RpfHeaders, StorageStalled, TransferProgress
+
+
+class RpfHeaderTest(unittest.TestCase):
+    def test_reads_only_verified_header_pages_and_handles_partial_tails(self):
+        cache = RpfHeaders()
+        cache.archives.add(3)
+        start = 1 << 20
+        page = cache.PAGE
+        data = bytearray((b"abcdefg" * 2000)[:2 * page + 17])
+        data[5:9] = b"9FPR"  # A marker inside an ordinary page.
+        data[page:page + 4] = b"9FPR"
+        data = bytes(data)
+        cache.remember(3, start, data)
+        self.assertIsNone(cache.read(3, start + 5, start + 9))
+        self.assertIsNone(cache.read(3, start + page - 2, start + page + 2))
+        self.assertEqual(cache.read(3, start + page + 7, start + len(data)), data[page + 7:])
+        self.assertIsNone(cache.read(3, start + 2 * page, start + len(data) + 1))
+        self.assertIsNone(cache.read(4, start + page, start + page + 4))
+
+    def test_page_budget_evicts_the_least_recently_read_page(self):
+        cache = RpfHeaders(max_pages=2)
+        cache.archives.add(1)
+        page = cache.PAGE
+        cache.remember(1, 0, b"9FPR" + bytes(2 * page - 4))
+        self.assertEqual(cache.read(1, 0, 4), b"9FPR")
+        cache.remember(1, 2 * page, b"9FPR")
+        self.assertIsNone(cache.read(1, page, page + 1))
+        self.assertEqual(cache.read(1, 0, 4), b"9FPR")
+        self.assertEqual(cache.read(1, 2 * page, 2 * page + 4), b"9FPR")
 
 
 class StorageWaitTest(unittest.TestCase):

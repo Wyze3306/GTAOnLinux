@@ -17,6 +17,8 @@ In the first visible run with that observer, Linux merged a 4 KiB read by the ti
 
 A further visible run resumed repeatedly and reached byte 7,848,431,616. This piece took 544 seconds to arrive, exceeding the then-fixed 380-second startup limit. The storage server now reports progress on pending reads every 45 seconds. The updated launcher uses elapsed time since progress to decide when to release a stalled session.
 
+A subsequent game process made 57 small audio reads over a 32.103-second stretch before its watchdog fired. All the requested data was already on USB. The mount now retains recently verified RPF directory pages in memory. With the header cache warm, replaying the same 57 reads in order through FUSE with direct I/O took 38.941 ms for 252 KiB. All 57 ranges matched an independent SHA-256-checked USB read. The 32.103 seconds include the game's work between requests. The replay measures storage alone.
+
 A separate 1280 × 720 graphics check ran with another GPU workload active and 921 MiB of local DXGI budget at startup. Wine and vkd3d-proton presented 12 D3D12 test frames on the RTX 4060. Readback from the visible Weston window confirmed the expected blue/yellow and green/yellow pixels. A second run on the headless GL backend produced both color pairs as well.
 
 The 16.667 ms setting was accepted by the title's clock. No gameplay frame rate was recorded in these runs. The graphics and audio checks above used independent test programs.

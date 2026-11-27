@@ -1,7 +1,7 @@
 """Project verified torrent ranges as a read-only filesystem over a private socket."""
 
 import argparse
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
 import errno
 from functools import lru_cache
@@ -33,6 +33,52 @@ class UnixHTTP(http.client.HTTPConnection):
 
 class StorageStalled(OSError):
     pass
+
+
+class RpfHeaders:
+    """Keep the short directory reads from verified archive blocks in RAM."""
+
+    PAGE = 4096
+    SPAN = 8 * PAGE
+
+    def __init__(self, max_pages=8192):
+        self.archives = set()
+        self.pages = OrderedDict()
+        self.max_pages = max_pages
+        self.lock = threading.Lock()
+
+    def remember(self, index, start, data):
+        if index in self.archives:
+            chunks = {}
+            offset = data.find(b"9FPR")
+            while offset >= 0:
+                if (start + offset) % self.PAGE == 0:
+                    for pos in range(offset, min(len(data), offset + self.SPAN), self.PAGE):
+                        chunks[index, start + pos] = data[pos:pos + self.PAGE]
+                offset = data.find(b"9FPR", offset + 4)
+            if chunks:
+                with self.lock:
+                    for key, page in chunks.items():
+                        self.pages[key] = page
+                        self.pages.move_to_end(key)
+                    while len(self.pages) > self.max_pages:
+                        self.pages.popitem(last=False)
+        return data
+
+    def read(self, index, start, end):
+        if index not in self.archives or not 0 < end - start <= self.SPAN:
+            return None
+        chunks = []
+        with self.lock:
+            for pos in range(start // self.PAGE * self.PAGE, end, self.PAGE):
+                key = (index, pos)
+                page = self.pages.get(key)
+                take = min(end - pos, self.PAGE)
+                if page is None or len(page) < take:
+                    return None
+                self.pages.move_to_end(key)
+                chunks.append(page[max(0, start - pos):take])
+        return b"".join(chunks)
 
 
 class TransferProgress:
@@ -76,6 +122,7 @@ class Remote:
         self.socket_path = socket_path
         self.local = threading.local()
         self.cache = None
+        self.headers = RpfHeaders()
         self.wait_path = str(Path(socket_path).with_name("storage-wait.sock"))
         self.read_ids = count(time.monotonic_ns())
 
@@ -145,7 +192,7 @@ class Remote:
         if self.cache:
             stored = self.cache.get(key, end - start + 1)
             if stored is not None:
-                return stored
+                return self.headers.remember(index, start, stored)
         headers = {"Range": f"bytes={start}-{end}"}
         if getattr(self.local, "reader_pid", None):
             headers["X-Storage-Wait"] = "1"
@@ -157,7 +204,7 @@ class Remote:
                 raise OSError("Short read from storage")
             if self.cache:
                 self.cache.put(key, data)
-            return data
+            return self.headers.remember(index, start, data)
 
 
 BLOCK_SIZE = 1 << 20
@@ -203,6 +250,8 @@ class VerifiedMount(llfuse.Operations):
             self.children[parent][key] = next_inode
             self.files[next_inode] = (index, size)
             self.names[index] = name
+            if path.suffix.lower() == ".rpf":
+                remote.headers.archives.add(index)
             self.total_bytes += size
             next_inode += 1
 
@@ -277,6 +326,11 @@ class VerifiedMount(llfuse.Operations):
         with llfuse.lock_released:
             self.remote.local.reader_pid = pid
             try:
+                # Cold reads and larger requests still use whole verified blocks.
+                # Warmers read each block normally and populate these same pages.
+                cached = self.remote.headers.read(index, off, end)
+                if cached is not None:
+                    return cached
                 while off < end:
                     start = off // BLOCK_SIZE * BLOCK_SIZE
                     block = self.remote.block(index, start, length)

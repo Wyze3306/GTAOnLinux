@@ -80,11 +80,63 @@ if [[ -n "$source" && "$source" != verified-pieces ]]; then
 fi
 launch_unit gtaonlinux-piece-mount -p Restart=on-failure -p RestartSec=2 \
   --setenv="PYTHONPATH=${STORAGE_PYTHONPATH:-}" /usr/bin/python3 "${args[@]}"
-for ((i=0; i<40; ++i)); do
-    if [[ "$(findmnt -n -o SOURCE --mountpoint "$mountpoint" || true)" == verified-pieces ]]; then break; fi
-    sleep .25
-done
-[[ "$(findmnt -n -o SOURCE --mountpoint "$mountpoint" || true)" == verified-pieces ]]
+wait_for_mount() {
+    local unit=gtaonlinux-piece-mount.service details key value source
+    local started=$SECONDS last_activity=$SECONDS previous= announced=0 activity stat_line
+    local -a fields
+    while :; do
+        if ! details=$(systemctl --user show --property=ActiveState,SubState,Result,ExecMainStatus,MainPID,CPUUsageNSec "$unit"); then
+            echo "Cannot query $unit from the user service manager." >&2
+            return 1
+        fi
+        local state=unknown substate=unknown result=unknown status=unknown pid=0 cpu=
+        while IFS='=' read -r key value; do
+            case $key in
+                ActiveState) state=$value ;;
+                SubState) substate=$value ;;
+                Result) result=$value ;;
+                ExecMainStatus) status=$value ;;
+                MainPID) pid=$value ;;
+                CPUUsageNSec) cpu=$value ;;
+            esac
+        done <<< "$details"
+        case $state/$substate in
+            */auto-restart*|inactive/*|failed/*|deactivating/*|maintenance/*|unknown/*)
+                echo "$unit is $state/$substate (result $result, exit $status). See journalctl --user -u $unit." >&2
+                return 1 ;;
+        esac
+        source=$(findmnt -n -o SOURCE --mountpoint "$mountpoint" || true)
+        if [[ $source == verified-pieces && ( $state == active || $state == reloading || $state == refreshing ) ]]; then
+            return 0
+        elif [[ -n $source && $source != verified-pieces ]]; then
+            echo "Mountpoint is occupied by $source" >&2
+            return 1
+        fi
+
+        # Building the index is real startup work even before llfuse publishes
+        # the mount. Only time out an active process that has stopped doing work.
+        activity="$pid:$cpu"
+        if [[ ! $cpu =~ ^[0-9]+$ || $cpu == 18446744073709551615 ]]; then
+            if [[ $pid =~ ^[1-9][0-9]*$ && -r /proc/$pid/stat ]] && stat_line=$(<"/proc/$pid/stat"); then
+                read -ra fields <<< "${stat_line##*) }"
+                activity="$pid:${fields[11]:-}:${fields[12]:-}"
+            fi
+        fi
+        if [[ $activity != "$previous" ]]; then
+            previous=$activity
+            last_activity=$SECONDS
+        elif (( SECONDS - last_activity >= 300 )); then
+            echo "$unit is $state/$substate but has shown no startup activity for 300 seconds. See journalctl --user -u $unit." >&2
+            return 1
+        fi
+        if (( announced == 0 && SECONDS - started >= 10 )); then
+            echo "Waiting for the verified storage mount. The service is $state/$substate." >&2
+            announced=1
+        fi
+        sleep .5
+    done
+}
+wait_for_mount
 if [[ -n "$warm_bin" ]]; then
     replay=("$warm_bin" "$mountpoint" --trace "$trace")
     lookahead=("$warm_bin" --follow "$socket" "$trace")

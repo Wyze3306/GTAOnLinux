@@ -91,6 +91,8 @@ install -m 600 storage/index_ranges.py "$STORE/kit/"
 
 On the PC, start the mount, then the index. The scanner inspects available, verified 4 MiB windows at up to 32 MiB/s. It records only numeric offsets. Two readers warm up to 2,048 one-MiB blocks inside the configured cache.
 
+The mount also keeps up to 32 MiB of verified archive directory pages in RAM. Reading a verified block with a page-aligned RPF header warms up to 32 KiB starting at that header. Short, repeated directory reads can then return directly from memory. An unverified or missing page follows the normal verified storage path.
+
 ```sh
 cargo build --release --bin rpf-headers
 ./storage/start-index.sh "$SERVER" "$REMOTE_STORE" "$MOUNT" audio.rpf "$PWD/target/release/rpf-headers"
