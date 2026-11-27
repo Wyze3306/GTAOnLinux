@@ -59,4 +59,8 @@ In the following ten-minute trial, all 24 predictions were used and four had fin
 
 Two fresh FUSE mounts tested 202 page-aligned 4 KiB reads observed in the game's BVH traversal. Their 77 physical torrent pieces had already passed verification. The first mount fetched each page once, taking 22.110 seconds in total and a median of 101.065 ms per read. The 202 SSD records occupied 833,856 bytes. After remounting and evicting the disk records from the kernel's page cache, the same reads took 0.023 seconds in total and a median of 0.104 ms. The test source refused payload reads during the second run and saw none. All 202 SHA-256 values matched the first run.
 
-The 16.667 ms setting was accepted by the title's clock. No gameplay frame rate was recorded in these runs. The graphics and audio checks above used independent test programs.
+On a real run, the old ALSA FIFO serialized audio clients and left more than 500 Wine audio threads waiting. The replacement uses a private PipeWire mixer with one stereo output tunnel. A Wine test through the normal launcher fed six WASAPI clients and delivered 88,800 frames in 1,805 ms on each measured stream, including the initial buffer. Thread count returned to three after 64 reopenings. The desktop capture reproduced both stereo test tones at the same time, both recording attempts were denied, and the private socket disappeared when the game process exited.
+
+The tested vkd3d-proton 3.2.0 build `cae8353ed` from GE-Proton11-14 opened the RTX 4060 with driver 550.163.01. It reported Direct3D feature level 12_0, shader model 6.6 and mesh shader tier 1. The geometry-enabled runtime created the three compute pipelines named in the upstream loading report. This check exercised pipeline creation. [Upstream loading report](https://github.com/Marvisak/VIctory/issues/144)
+
+The 16.667 ms setting was accepted by the title's clock. No gameplay frame rate was recorded in these runs.

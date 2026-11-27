@@ -6,7 +6,7 @@ The launcher requests **1280 × 720 at 60 Hz** and records presentation timings.
 
 ## Install
 
-The Linux launcher requires Rust 1.89 or newer, a 64-bit Wine installation with its Wayland and ALSA drivers, Weston with its GL renderer and kiosk shell, bubblewrap, Coreutils and `pacat`. The GPU needs Vulkan support for the D3D12 features used by the runtime, including mesh shaders. The Windows runtime builds on Linux with Rust 1.98.1 and x86-64 MinGW-w64.
+The Linux launcher requires Rust 1.89 or newer, 64-bit Wine with its Wayland and PulseAudio drivers, Weston with its GL renderer and kiosk shell, bubblewrap and Coreutils. Audio playback uses PipeWire with its Pulse tunnel module, WirePlumber with the `policy` profile, and `pactl`. The desktop must have a working PulseAudio or PipeWire-Pulse output. The GPU needs Vulkan support for the D3D12 features used by the runtime, including mesh shaders. The Windows runtime builds on Linux with Rust 1.98.1 and x86-64 MinGW-w64.
 
 ```sh
 cargo install --path . --locked

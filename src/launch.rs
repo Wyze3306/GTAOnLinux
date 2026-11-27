@@ -369,7 +369,7 @@ pub fn run(mode: Mode) -> Result<(), String> {
         bind(&mut cmd, "--bind", src, dest);
     }
     let mut dll_overrides = String::from(
-        "dxgi,d3d12,d3d12core,d3dcompiler_47=n;winepulse.drv,winemenubuilder.exe,winedbg.exe,mscoree,mshtml=d",
+        "dxgi,d3d12,d3d12core,d3dcompiler_47=n;winemenubuilder.exe,winedbg.exe,mscoree,mshtml=d",
     );
     if let Some(display) = &display {
         bind(&mut cmd, "--ro-bind", &display.socket(), "/run/player/game");
@@ -383,6 +383,9 @@ pub fn run(mode: Mode) -> Result<(), String> {
     }
     if let Some(audio) = &audio {
         audio.configure(&mut cmd);
+        dll_overrides.push_str(";winepulse.drv=b;winealsa.drv=d");
+    } else {
+        dll_overrides.push_str(";winepulse.drv=d");
     }
     for (key, value) in [
         ("HOME", "/home/player"),
