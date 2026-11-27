@@ -15,8 +15,35 @@ import threading
 import libtorrent as lt
 
 
+class PieceWindow:
+    """Raise at most two regular requests without adding streaming deadlines."""
+
+    def __init__(self, handle, last_piece, width):
+        self.handle = handle
+        self.last_piece = last_piece
+        self.width = width
+        self.anchor = None
+        self.candidates = deque()
+        self.active = set()
+
+    def move(self, piece):
+        if piece == self.anchor:
+            return
+        self.anchor = piece
+        self.candidates = deque(range(piece + 1, min(piece + self.width, self.last_piece) + 1))
+        self.fill()
+
+    def fill(self):
+        self.active = {piece for piece in self.active if not self.handle.have_piece(piece)}
+        while self.candidates and len(self.active) < 2:
+            piece = self.candidates.popleft()
+            if piece not in self.active and not self.handle.have_piece(piece):
+                self.handle.piece_priority(piece, 7)
+                self.active.add(piece)
+
+
 class PieceServer:
-    def __init__(self, handle, info, directory, relative_root):
+    def __init__(self, handle, info, directory, relative_root, audio_ahead=0):
         if not info.info_hashes().has_v1():
             raise ValueError("This reader needs v1 piece hashes")
         self.handle = handle
@@ -26,6 +53,8 @@ class PieceServer:
         self.pending = {}
         self.closed = False
         self.files = {}
+        self.audio_index = None
+        self.audio_window = None
         entries = []
         storage = info.files()
         for index in range(storage.num_files()):
@@ -39,6 +68,10 @@ class PieceServer:
             size = storage.file_size(index)
             self.files[index] = (storage.file_offset(index), size)
             entries.append([index, relative.as_posix(), size])
+            if audio_ahead and size and relative.as_posix() == "audio.rpf":
+                last = (storage.file_offset(index) + size - 1) // info.piece_length()
+                self.audio_index = index
+                self.audio_window = PieceWindow(handle, last, audio_ahead)
         self.manifest = json.dumps(entries).encode()
         content_id = str(info.info_hashes().v1)
         self.identity = json.dumps({"id": content_id, "piece_length": info.piece_length(), "files": entries}).encode()
@@ -68,6 +101,9 @@ class PieceServer:
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
 
     def prefetch_heads(self):
+        if self.audio_window:
+            with self.lock:
+                self.audio_window.fill()
         self.active_heads = {p for p in self.active_heads if not self.handle.have_piece(p)}
         while self.heads and len(self.active_heads) < 3:
             piece = self.heads.popleft()
@@ -75,7 +111,7 @@ class PieceServer:
                 self.handle.set_piece_deadline(piece, 15000)
                 self.active_heads.add(piece)
 
-    def piece(self, index, background=False):
+    def piece(self, index, background=False, audio=False):
         with self.lock:
             if self.closed:
                 raise OSError("Transfer stopped")
@@ -83,16 +119,19 @@ class PieceServer:
                 self.cache.move_to_end(index)
                 return self.cache[index]
             future = self.pending.get(index)
+            available = self.handle.have_piece(index)
             if future is None:
                 future = self.pending[index] = Future()
-                if self.handle.have_piece(index):
+                if available:
                     self.handle.read_piece(index)
                 else:
                     # The read_piece_alert arrives only once this piece is available.
                     self.handle.set_piece_deadline(index, 5000 if background else 0,
                                                    lt.torrent_handle.alert_when_available)
-            elif not background and not self.handle.have_piece(index):
+            elif not background and not available:
                 self.handle.set_piece_deadline(index, 0, lt.torrent_handle.alert_when_available)
+            if audio and not background and not available:
+                self.audio_window.move(index)
         return future.result(timeout=180)
 
     def accept(self, alert):
@@ -123,7 +162,7 @@ class PieceServer:
         parts = []
         while position <= base + end:
             number, offset = divmod(position, piece_size)
-            data = self.piece(number, background)
+            data = self.piece(number, background, index == self.audio_index)
             length = min(len(data) - offset, base + end + 1 - position)
             parts.append(data[offset:offset + length])
             position += length

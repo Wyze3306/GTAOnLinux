@@ -15,7 +15,13 @@ parser = argparse.ArgumentParser(description="Receive the selected game files an
 parser.add_argument("--work", type=Path, default=Path("/work"))
 parser.add_argument("--status", type=Path, default=Path("/status"))
 parser.add_argument("--metainfo", type=Path, default=Path("/kit/package.torrent"))
+parser.add_argument("--request-timeout", type=int, default=12, metavar="SECONDS",
+                    help="peer timeout for re-requesting an outstanding block")
+parser.add_argument("--audio-ahead-pieces", type=int, default=8, metavar="COUNT",
+                    help="forward window after a cold audio read, from 0 to 16 pieces")
 options = parser.parse_args()
+if options.request_timeout < 1 or not 0 <= options.audio_ahead_pieces <= 16:
+    parser.error("Expected a positive block timeout and an audio window between 0 and 16 pieces")
 work = options.work.resolve()
 report = options.status.resolve()
 metainfo = lt.torrent_info(str(options.metainfo))
@@ -53,17 +59,30 @@ for idx in range(fs.num_files()):
 if not any(priorities):
     raise ValueError('The Game directory is missing')
 params.file_priorities = priorities
+# A checkpoint also stores independent piece priorities. Rebuild those from
+# this run's file policy, retaining the verified pieces in the resume data.
+piece_priorities = [0] * metainfo.num_pieces()
+for i, priority in enumerate(priorities):
+    size = fs.file_size(i)
+    if not priority or not size:
+        continue
+    offset = fs.file_offset(i)
+    for piece in range(offset // metainfo.piece_length(), (offset + size - 1) // metainfo.piece_length() + 1):
+        piece_priorities[piece] = max(piece_priorities[piece], priority)
+params.piece_priorities = piece_priorities
 settings = {
     'listen_interfaces': '0.0.0.0:0',
     'enable_upnp': False, 'enable_natpmp': False, 'enable_lsd': False,
     'enable_incoming_tcp': False, 'enable_incoming_utp': False,
     'unchoke_slots_limit': 0, 'allowed_fast_set_size': 0,
     'connections_limit': 100, 'download_rate_limit': 48 * 1024**2,
+    'request_timeout': options.request_timeout,
     'alert_mask': int(lt.alert.category_t.error_notification | lt.alert.category_t.storage_notification | lt.alert.category_t.status_notification),
     'aio_threads': 3, 'enable_dht': not metainfo.priv(),
     'apply_ip_filter_to_trackers': True,
 }
 session = lt.session(settings)
+request_timeout = session.get_settings()['request_timeout']
 filter_ = lt.ip_filter()
 for cidr in ('0.0.0.0/8', '10.0.0.0/8','100.64.0.0/10','127.0.0.0/8',
              '169.254.0.0/16','172.16.0.0/12','192.168.0.0/16','224.0.0.0/4',
@@ -73,7 +92,7 @@ for cidr in ('0.0.0.0/8', '10.0.0.0/8','100.64.0.0/10','127.0.0.0/8',
 session.set_ip_filter(filter_)
 handle = session.add_torrent(params)
 handle.set_max_uploads(0)
-reader = PieceServer(handle, metainfo, report, PurePosixPath(metainfo.name(), 'Game'))
+reader = PieceServer(handle, metainfo, report, PurePosixPath(metainfo.name(), 'Game'), options.audio_ahead_pieces)
 stopping = False
 def stop(signum, frame):
     global stopping
@@ -113,7 +132,8 @@ while not stopping:
     stats = dict(state=str(status.state), wanted=status.total_wanted, verified=status.total_wanted_done,
                  received=status.total_payload_download, uploaded=status.total_payload_upload,
                  bytes_per_sec=status.download_payload_rate, peers=status.num_peers, seeds=status.num_seeds,
-                 trackers=len(params.trackers), complete=complete, finished=finished, timestamp=int(time.time()))
+                 trackers=len(params.trackers), complete=complete, finished=finished, timestamp=int(time.time()),
+                 request_timeout_seconds=request_timeout, audio_ahead_pieces=options.audio_ahead_pieces)
     stats["files"] = {name: {"verified": progress[i], "size": fs.file_size(i), "priority": priorities[i]}
                       for i, name in enumerate(names) if priorities[i]}
     atomic(report/'progress.json', json.dumps(stats, indent=2).encode())

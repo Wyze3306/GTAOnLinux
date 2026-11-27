@@ -47,6 +47,13 @@ journalctl --user -u gtaonlinux-piece-mount -u gtaonlinux-piece-warm -n 30
 ssh "$SERVER" "cat '$REMOTE_STORE/status/progress.json'"
 ```
 
+The receiver asks another peer for an overdue block after 12 seconds. A cold foreground audio read also raises the ordinary priority of at most two pieces from the next eight. Each foreground read still requests its own missing piece immediately. `progress.json` records the active peer timeout and window width. To compare with a 60-second peer timeout and disable the window, stop the receiver and run this command on the server.
+
+```sh
+systemctl --user stop gtaonlinux-fetch.service
+"$STORE/kit/box.sh" /usr/bin/python3 /kit/receive.py --request-timeout 60 --audio-ahead-pieces 0
+```
+
 To switch running Python workers to the Rust binary, restart the two workers after installing it. The mounted files stay available during the switch.
 
 ```sh

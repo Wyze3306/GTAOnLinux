@@ -1,7 +1,7 @@
 """Run with python3-libtorrent. All test inputs are generated locally."""
 
 from collections import OrderedDict
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from hashlib import sha1
 from http.client import HTTPConnection
 import json
@@ -20,7 +20,41 @@ import libtorrent as lt
 import piece_server
 
 
+def make_torrent(work, entries):
+    files = lt.file_storage()
+    for relative, data in entries:
+        file = work / relative
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(data)
+        files.add_file(relative, len(data))
+    torrent = lt.create_torrent(files, 16384, lt.create_torrent.v1_only)
+    torrent.set_priv(True)
+    lt.set_piece_hashes(torrent, str(work))
+    return lt.bencode(torrent.generate())
+
+
 class ProjectionTest(unittest.TestCase):
+    def test_audio_window_keeps_two_regular_requests_and_respects_file_end(self):
+        complete = {12}
+        calls = []
+        handle = SimpleNamespace(have_piece=complete.__contains__,
+                                 piece_priority=lambda piece, priority: calls.append((piece, priority)))
+        window = piece_server.PieceWindow(handle, last_piece=20, width=8)
+        window.move(10)
+        window.move(10)
+        self.assertEqual(calls, [(11, 7), (13, 7)])
+        window.move(18)
+        self.assertEqual(len(calls), 2)
+        complete.add(11)
+        window.fill()
+        self.assertEqual(window.active, {13, 19})
+        complete.update({13, 19})
+        window.fill()
+        self.assertEqual(calls, [(11, 7), (13, 7), (19, 7), (20, 7)])
+        complete.add(20)
+        window.fill()
+        self.assertFalse(window.active)
+
     def test_sparse_or_corrupt_piece_never_reaches_reader(self):
         # A verified-once file can subsequently supply a sparse read or be
         # modified. Exercise the separate digest check on the delivery path.
@@ -48,36 +82,93 @@ class ProjectionTest(unittest.TestCase):
                         future.result()
                     self.assertNotIn(0, reader.cache)
 
+    def test_sparse_file_waits_for_a_hash_verified_piece(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            relative = "fixture/Game/test.rpf"
+            good = bytes(range(251)) * 263
+            info = lt.torrent_info(lt.bdecode(make_torrent(root / "seed", [(relative, good)])))
+            target = root / "download" / relative
+            target.parent.mkdir(parents=True)
+            with target.open("wb") as f:
+                f.truncate(len(good))
+            block = info.piece_length()
+            params = lt.add_torrent_params()
+            params.ti, params.save_path = info, str(root / "download")
+            params.flags &= ~(lt.torrent_flags.paused | lt.torrent_flags.auto_managed)
+            session = lt.session({"enable_dht": False, "enable_lsd": False,
+                                  "enable_upnp": False, "enable_natpmp": False,
+                                  "enable_outgoing_tcp": False, "enable_outgoing_utp": False,
+                                  "enable_incoming_tcp": False, "enable_incoming_utp": False,
+                                  "alert_mask": int(lt.alert.category_t.all_categories)})
+            handle = session.add_torrent(params)
+            reader = piece_server.PieceServer(handle, info, root, Path("fixture/Game"))
+
+            def pump(condition):
+                end = time.monotonic() + 5
+                while time.monotonic() < end:
+                    session.wait_for_alert(50)
+                    alerts = session.pop_alerts()
+                    for alert in alerts:
+                        reader.accept(alert)
+                    if condition(alerts):
+                        return
+                self.fail("Timed out waiting for the local torrent")
+
+            def read_missing():
+                with socket.socket(socket.AF_UNIX) as stream:
+                    stream.settimeout(8)
+                    stream.connect(str(reader.path))
+                    client = HTTPConnection("localhost")
+                    client.sock = stream
+                    client.request("GET", "/file/0", headers={"Range": f"bytes={block}-{block + 255}"})
+                    response = client.getresponse()
+                    return response.status, response.read()
+
+            with ThreadPoolExecutor(max_workers=1) as requests:
+                try:
+                    pump(lambda _: handle.status().state == lt.torrent_status.downloading)
+                    result = requests.submit(read_missing)
+                    pump(lambda _: 1 in reader.pending)
+                    self.assertFalse(result.done())
+                    handle.add_piece(1, bytes(block), 0)
+                    pump(lambda alerts: any(isinstance(a, lt.hash_failed_alert) for a in alerts))
+                    self.assertFalse(handle.have_piece(1))
+                    self.assertFalse(result.done())
+                    handle.add_piece(1, good[block:2 * block], 0)
+                    pump(lambda _: result.done())
+                    self.assertEqual(result.result(), (206, good[block:block + 256]))
+                finally:
+                    reader.close()
+
     def test_paused_completed_transfer_serves_ranges_after_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             work = root / "data"
             status = root / "status"
             status.mkdir()
-            files = lt.file_storage()
             first = bytes(range(251)) * 187
             second = bytes(reversed(range(251))) * 250
-            for relative, data in [("fixture/Game/first.bin", first),
-                                   ("fixture/Game/second.rpf", second),
-                                   ("fixture/Other/discard.txt", b"outside")]:
-                file = work / relative
-                file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_bytes(data)
-                files.add_file(relative, len(data))
-            torrent = lt.create_torrent(files, 16384, lt.create_torrent.v1_only)
-            torrent.set_priv(True)
-            lt.set_piece_hashes(torrent, str(work))
             metadata = root / "fixture.torrent"
-            metadata.write_bytes(lt.bencode(torrent.generate()))
+            metadata.write_bytes(make_torrent(work, [("fixture/Game/first.bin", first),
+                                                    ("fixture/Game/audio.rpf", second),
+                                                    ("fixture/Other/discard.txt", b"outside")]))
             command = [sys.executable, str(Path(__file__).with_name("receive.py")),
                        "--work", str(work), "--status", str(status), "--metainfo", str(metadata)]
             for attempt in range(2):
+                previous_checkpoint = None
                 if attempt:
                     checkpoint = lt.read_resume_data((status / "resume.bin").read_bytes())
                     self.assertTrue(checkpoint.flags & lt.torrent_flags.paused)
+                    # An older checkpoint can have independent piece priorities.
+                    # They must not interfere with resuming a completed download.
+                    checkpoint.piece_priorities = [1] * len(checkpoint.have_pieces)
+                    (status / "resume.bin").write_bytes(lt.write_resume_data_buf(checkpoint))
+                    previous_checkpoint = (status / "resume.bin").stat().st_mtime_ns
                     (status / "progress.json").unlink()
                 with (root / "receiver.log").open("w+") as log:
-                    process = subprocess.Popen(command, stdout=log, stderr=log)
+                    trial = ["--request-timeout", "60", "--audio-ahead-pieces", "0"] if attempt else []
+                    process = subprocess.Popen(command + trial, stdout=log, stderr=log)
                     try:
                         for _ in range(150):
                             progress = status / "progress.json"
@@ -88,7 +179,8 @@ class ProjectionTest(unittest.TestCase):
                                     and (status / "resume.bin").exists()):
                                 # The pause must already have reached libtorrent.
                                 saved = lt.read_resume_data((status / "resume.bin").read_bytes())
-                                if saved.flags & lt.torrent_flags.paused:
+                                fresh = (status / "resume.bin").stat().st_mtime_ns != previous_checkpoint
+                                if fresh and saved.flags & lt.torrent_flags.paused:
                                     break
                             time.sleep(.1)
                         else:
@@ -96,6 +188,16 @@ class ProjectionTest(unittest.TestCase):
                         report = json.loads(progress.read_text())
                         self.assertEqual(report["uploaded"], 0)
                         self.assertEqual(report["peers"], 0)
+                        self.assertEqual(report["request_timeout_seconds"], 60 if attempt else 12)
+                        self.assertEqual(report["audio_ahead_pieces"], 0 if attempt else 8)
+                        if attempt:
+                            info = lt.torrent_info(str(metadata))
+                            fs = info.files()
+                            audio = next(i for i in range(fs.num_files()) if fs.file_name(i) == "audio.rpf")
+                            interior = fs.file_offset(audio) // info.piece_length() + 1
+                            self.assertTrue(saved.have_pieces[interior])
+                            # Libtorrent omits the per-piece array on finished torrents.
+                            self.assertEqual(saved.file_priorities[audio], 6)
                         connection = HTTPConnection("localhost", timeout=6)
                         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
                             stream.settimeout(6)
@@ -106,8 +208,8 @@ class ProjectionTest(unittest.TestCase):
                             self.assertEqual(response.status, 200)
                             manifest = json.loads(response.read())
                             names = {name: idx for idx, name, _ in manifest["files"]}
-                            self.assertEqual(set(names), {"first.bin", "second.rpf"})
-                            connection.request("GET", f"/file/{names['second.rpf']}",
+                            self.assertEqual(set(names), {"first.bin", "audio.rpf"})
+                            connection.request("GET", f"/file/{names['audio.rpf']}",
                                                headers={"Range": "bytes=1700-20000"})
                             response = connection.getresponse()
                             self.assertEqual(response.status, 206)
