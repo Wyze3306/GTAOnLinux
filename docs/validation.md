@@ -32,6 +32,17 @@ A clean GE-Proton11-12 prefix initialized without the runner's template failed t
 
 A second FUSE mount reproduced a cold read of the 4 KiB `ttdb_interiors_1_3.ttpf` header in 154.464 ms and a repeated direct read in 2.141 ms. The capture showed one HTTP request for bytes 0–4095. Its first 16 MiB torrent piece was verified before the test and the following piece was still missing at the end. The header's SHA-256 matched an independent read of the same range.
 
+The title issued twelve parallel 16-byte reads in `pack/core_bvh4/core_bvh4.rpf`. Two records at offsets 36,810,752 and 36,966,400 occupied the same verified torrent piece. Reading their full 1 MiB cache block also required the following piece. While that piece still had only 1,023 of 1,024 blocks, a prototype FUSE mount returned the page at 36,810,752 in 77.967 ms and repeated it in 0.057 ms. A separate mount using the integrated code subsequently took 160.886 ms and 0.069 ms. Each pair of kernel reads produced one HTTP 206 for exactly 4,096 bytes. The page SHA-256 matched an independent server read.
+
+Six temporary FUSE mounts tested a fresh file lookup while an offline source held parallel reads for 1.5 seconds. The game mount continued running throughout. Times are milliseconds for a single `stat` in each condition.
+
+| Concurrent reads | 8 FUSE workers | 16 FUSE workers | 24 FUSE workers |
+| --- | ---: | ---: | ---: |
+| 12 | 1,546.299 | 3.513 | 0.784 |
+| 18 | 1,516.122 | 1,509.196 | 0.239 |
+
+On the running game, the first 39 distinct 16-byte BVH probes were page-aligned. Their maximum offset advanced from 35.3 to 107.9 MiB across successive 20-second samples, while some readers remained behind. A separate window requested ordinary-priority pieces up to 64 MiB ahead of the maximum actual kernel read. An isolated metadata access at the end of the 8.3 GB archive was excluded from the cursor. During the initial 212-second trial the cursor moved from byte 1,253,638,144 to 2,316,677,120. One of the six forward requests was observed on a real read within this interval. Median time between the first and last sampled foreground wait for a completed piece was 68 seconds in the preceding interval (nine pieces) and 82.5 seconds during the trial (ten). Median torrent receive rate also fell from 1.20 to 1.08 MiB/s. The changed workload and peer rate limit attribution.
+
 A separate 1280 × 720 graphics check ran with another GPU workload active and 921 MiB of local DXGI budget at startup. Wine and vkd3d-proton presented 12 D3D12 test frames on the RTX 4060. Readback from the visible Weston window confirmed the expected blue/yellow and green/yellow pixels. A second run on the headless GL backend produced both color pairs as well.
 
 The 16.667 ms setting was accepted by the title's clock. No gameplay frame rate was recorded in these runs. The graphics and audio checks above used independent test programs.

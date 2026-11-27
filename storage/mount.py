@@ -2,7 +2,7 @@
 
 import argparse
 from collections import OrderedDict, defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import errno
 from functools import lru_cache
 import http.client
@@ -36,7 +36,7 @@ class StorageStalled(OSError):
 
 
 class RpfHeaders:
-    """Keep verified RPF directory pages and TTDB header pages in bounded RAM."""
+    """Keep verified archive pages and TTDB headers in bounded RAM."""
 
     PAGE = 4096
     SPAN = 8 * PAGE
@@ -44,14 +44,17 @@ class RpfHeaders:
     def __init__(self, max_pages=8192):
         self.archives = set()
         self.tables = set()
+        self.scatter = set()
         self.pages = OrderedDict()
         self.max_pages = max_pages
         self.lock = threading.Lock()
 
     def remember(self, index, start, data):
-        if index in self.tables and start == 0:
+        if index in self.scatter:
+            self.remember_pages(index, start, data, start + len(data))
+        elif index in self.tables and start == 0:
             # A complete first block can also serve future short table reads.
-            self.remember_table(index, start, data[:self.SPAN], len(data))
+            self.remember_pages(index, start, data[:self.SPAN], len(data))
         elif index in self.archives:
             chunks = {}
             offset = data.find(b"9FPR")
@@ -75,11 +78,20 @@ class RpfHeaders:
     def table_header(self, index, start, end):
         return index in self.tables and 0 <= start < end <= self.SPAN
 
-    def remember_table(self, index, start, data, size):
+    def narrow(self, index, start, end):
+        if self.table_header(index, start, end):
+            return True
+        # The engine probes aligned records in the BVH archive. The FUSE
+        # kernel rounds each observed probe to one through four pages.
+        return (index in self.scatter and start >= 0 and start % self.PAGE == 0
+                and 0 < end - start <= 4 * self.PAGE
+                and start // BLOCK_SIZE == (end - 1) // BLOCK_SIZE)
+
+    def remember_pages(self, index, start, data, size):
         # Cache only whole pages (including the actual last page of a file).
         # An unaligned request still returns its exact verified bytes.
         first = (start + self.PAGE - 1) // self.PAGE * self.PAGE
-        end = min(start + len(data), self.SPAN)
+        end = start + len(data)
         chunks = {}
         for pos in range(first, end, self.PAGE):
             length = min(self.PAGE, size - pos)
@@ -147,6 +159,7 @@ class Remote:
         self.local = threading.local()
         self.cache = None
         self.headers = RpfHeaders()
+        self.speculative_slots = threading.BoundedSemaphore(4)
         self.wait_path = str(Path(socket_path).with_name("storage-wait.sock"))
         self.read_ids = count(time.monotonic_ns())
 
@@ -218,25 +231,25 @@ class Remote:
     def verified_range(self, index, start, end, size, progress):
         interval = f"{start}-{end - 1}"
         headers = {"Range": f"bytes={interval}"}
-        if getattr(self.local, "reader_pid", None):
-            headers["X-Storage-Wait"] = "1"
-        else:
-            headers["X-Read-Ahead"] = "1"
-        data = self.get(f"/file/{index}", 206, headers, f"bytes {interval}/{size}", progress)
+        foreground = bool(getattr(self.local, "reader_pid", None))
+        headers["X-Storage-Wait" if foreground else "X-Read-Ahead"] = "1"
+        with (nullcontext() if foreground else self.speculative_slots):
+            data = self.get(f"/file/{index}", 206, headers, f"bytes {interval}/{size}", progress)
         if len(data) != end - start:
             raise OSError("Short read from storage")
         return data
 
     def header(self, index, start, end, size):
         pages = self.headers.read(index, start, end)
-        if pages is not None or not self.headers.table_header(index, start, end):
+        if pages is not None or not self.headers.narrow(index, start, end):
             return pages
-        block = self.cached_block(index, 0, size)
+        block_start = start // BLOCK_SIZE * BLOCK_SIZE
+        block = self.cached_block(index, block_start, size)
         if block is not None:
-            return block[start:end]
+            return block[start - block_start:end - block_start]
         with self.cold_read() as progress:
             data = self.verified_range(index, start, end, size, progress)
-            self.headers.remember_table(index, start, data, size)
+            self.headers.remember_pages(index, start, data, size)
             return data
 
     @lru_cache(maxsize=16)
@@ -296,6 +309,8 @@ class VerifiedMount(llfuse.Operations):
             self.names[index] = name
             if path.suffix.lower() == ".rpf":
                 remote.headers.archives.add(index)
+                if path.as_posix().lower() == "pack/core_bvh4/core_bvh4.rpf":
+                    remote.headers.scatter.add(index)
             elif path.suffix.lower() == ".ttpf" and "ttdb" in path.parts:
                 remote.headers.tables.add(index)
             self.total_bytes += size
@@ -408,6 +423,8 @@ if __name__ == "__main__":
     filesystem = VerifiedMount(Remote(args.socket), args.cache_dir, args.cache_bytes, args.trace)
     llfuse.init(filesystem, args.mountpoint, llfuse.default_options | {"ro", "fsname=verified-pieces"})
     try:
-        llfuse.main(workers=8)
+        # The game issues 12 concurrent probes. Leave room for metadata and
+        # other callers while those reads wait for missing pieces.
+        llfuse.main(workers=24)
     finally:
         llfuse.close()

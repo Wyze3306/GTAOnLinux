@@ -41,6 +41,8 @@ ls -l "$MOUNT"
 
 Re-run the same start command after a reboot or disconnection. It starts missing units, reuses verified transfer data and cached blocks, and replays previous reads. A second worker uses the live trace to request adjacent pieces. The script finds `gta-storage-warm` on `PATH` when `STORAGE_WARM_BIN` is unset. A private installation of `llfuse` can be selected with `STORAGE_PYTHONPATH`. Unset `STORAGE_CACHE` to use the small in-memory cache alone.
 
+The projection runs 24 FUSE workers so file lookups can proceed during parallel game reads. At most four speculative requests from the mount can wait on the remote range service at once.
+
 ```sh
 ./storage/start.sh "$SERVER" "$REMOTE_STORE" "$MOUNT"
 journalctl --user -u gtaonlinux-piece-mount -u gtaonlinux-piece-warm -n 30
@@ -96,6 +98,8 @@ On the PC, start the mount, then choose the archives to scan. Each index reads v
 The mount also keeps up to 32 MiB of verified archive directory pages in RAM. Reading a verified block with a page-aligned RPF header warms up to 32 KiB starting at that header. Short, repeated directory reads can then return directly from memory. An unverified or missing page follows the normal verified storage path.
 
 Small reads in the first 32 KiB of a TTDB table use the verified bytes that the title actually requested. An existing local block can satisfy them. A cold table header can therefore arrive as soon as its own torrent piece is complete, even when the remainder of the first MiB extends into a missing piece. Complete header pages share the bounded memory cache.
+
+The title also probes aligned records throughout `pack/core_bvh4/core_bvh4.rpf`. For this archive, a page-aligned read of up to 16 KiB inside one cache block uses its exact verified range. Repeated probes reuse the same page cache, and an existing verified block supplies any pages it contains.
 
 ```sh
 cargo build --release --bin rpf-headers

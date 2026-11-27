@@ -1,5 +1,6 @@
 """Exercise cold read notifications on the PC with python3-llfuse installed."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from http.server import BaseHTTPRequestHandler
 import json
@@ -129,7 +130,82 @@ class RpfHeaderTest(unittest.TestCase):
         self.assertEqual(cache.read(1, 2 * page, 2 * page + 4), b"9FPR")
 
 
+class BvhPageTest(unittest.TestCase):
+    def test_only_recognized_aligned_probes_fetch_an_exact_page(self):
+        remote = Remote("/unused")
+        manifest = {"files": [[5, "pack/core_bvh4/core_bvh4.rpf", 3 * BLOCK_SIZE],
+                              [6, "other/core_bvh4.rpf", 3 * BLOCK_SIZE]]}
+        remote.get = Mock(return_value=json.dumps(manifest).encode())
+        VerifiedMount(remote)
+        page = remote.headers.PAGE
+        start = BLOCK_SIZE + 11 * page
+        size = 3 * BLOCK_SIZE
+        self.assertIsNone(remote.header(6, start, start + page, size))
+        self.assertIsNone(remote.header(5, start + 1, start + 17, size))
+        self.assertIsNone(remote.header(5, start, start + 5 * page, size))
+        self.assertIsNone(remote.header(5, BLOCK_SIZE - page, BLOCK_SIZE + page, size))
+        data = b"probe" + bytes(page - 5)
+        remote.get = Mock(return_value=data)
+        self.assertEqual(remote.header(5, start, start + page, size), data)
+        interval = f"{start}-{start + page - 1}"
+        remote.get.assert_called_once_with("/file/5", 206, {"Range": f"bytes={interval}", "X-Read-Ahead": "1"},
+                                           f"bytes {interval}/{size}", None)
+        self.assertEqual(remote.header(5, start + 2, start + 5, size), b"obe")
+        self.assertEqual(remote.get.call_count, 1)
+
+    def test_verified_whole_block_already_contains_scattered_probes(self):
+        remote = Remote("/unused")
+        remote.headers.archives.add(5)
+        remote.headers.scatter.add(5)
+        start = BLOCK_SIZE
+        data = bytearray(BLOCK_SIZE)
+        data[4096:4100] = b"page"
+        remote.get = Mock(return_value=bytes(data))
+        self.addCleanup(remote.block.cache_clear)
+        remote.block(5, start, 3 * BLOCK_SIZE)
+        self.assertEqual(remote.header(5, start + 4096, start + 4100, 3 * BLOCK_SIZE), b"page")
+        remote.get.assert_called_once()
+
+
 class StorageWaitTest(unittest.TestCase):
+    def test_speculation_is_bounded_and_a_foreground_read_can_pass(self):
+        remote = Remote("/unused")
+        release = threading.Event()
+        condition = threading.Condition()
+        active = 0
+        peak = 0
+
+        def fetch(_path, _status, headers, _range, _progress):
+            nonlocal active, peak
+            if headers.get("X-Read-Ahead") == "1":
+                with condition:
+                    active += 1
+                    peak = max(active, peak)
+                    condition.notify_all()
+                try:
+                    if not release.wait(3):
+                        raise TimeoutError("test did not release the warmers")
+                finally:
+                    with condition:
+                        active -= 1
+            return b"x"
+
+        def foreground():
+            remote.local.reader_pid = os.getpid()
+            return remote.verified_range(9, 0, 1, 1, None)
+
+        remote.get = fetch
+        with ThreadPoolExecutor(max_workers=7) as pool:
+            warm = [pool.submit(remote.verified_range, i, 0, 1, 1, None) for i in range(6)]
+            try:
+                with condition:
+                    self.assertTrue(condition.wait_for(lambda: active == 4, timeout=2))
+                self.assertEqual(pool.submit(foreground).result(timeout=1), b"x")
+            finally:
+                release.set()
+            self.assertEqual([job.result() for job in warm], [b"x"] * 6)
+        self.assertEqual(peak, 4)
+
     def test_only_advancing_transfer_or_piece_counts_extend_a_wait(self):
         now = [0]
         renew = Mock()
