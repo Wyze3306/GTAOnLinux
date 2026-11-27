@@ -1,7 +1,7 @@
 """Run with python3-libtorrent. All test inputs are generated locally."""
 
 from collections import OrderedDict
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha1
 from http.client import HTTPConnection
 import json
@@ -70,7 +70,8 @@ class ProjectionTest(unittest.TestCase):
             ec = SimpleNamespace(value=lambda: 0)
         with patch.object(piece_server.lt, "read_piece_alert", ReadAlert):
             for data in (bytes(len(good)), good[:-1], good[:-1] + bytes([good[-1] ^ 1]), good):
-                future = reader.pending[0] = Future()
+                request = reader.pending[0] = piece_server.PendingPiece()
+                future = request.future
                 alert = ReadAlert()
                 alert.buffer = data
                 reader.accept(alert)
@@ -81,6 +82,38 @@ class ProjectionTest(unittest.TestCase):
                     with self.assertRaises(OSError):
                         future.result()
                     self.assertNotIn(0, reader.cache)
+
+    def test_expired_request_clears_and_lost_disk_alert_retries(self):
+        good = b"verified local fixture"
+        reader = piece_server.PieceServer.__new__(piece_server.PieceServer)
+        reader.lock = threading.Lock()
+        reader.pending, reader.cache, reader.closed = {}, OrderedDict(), False
+        reader.info = SimpleNamespace(piece_size=lambda _: len(good), hash_for_piece=lambda _: sha1(good).digest())
+        calls = []
+        available = False
+        reader.handle = SimpleNamespace(have_piece=lambda _: available,
+                                        set_piece_deadline=lambda *args: None,
+                                        read_piece=lambda piece: calls.append(piece))
+        class ReadAlert:
+            piece, buffer = 0, good
+            ec = SimpleNamespace(value=lambda: 0)
+        with patch.object(piece_server, "ALERT_RETRY", .025), patch.object(piece_server, "READ_TIMEOUT", .1):
+            with self.assertRaises(TimeoutError):
+                reader.piece(0)
+            self.assertFalse(reader.pending)
+            self.assertFalse(calls)
+        # Make the piece available but drop the first read_piece_alert.
+        available = True
+        with patch.object(piece_server, "ALERT_RETRY", .025), patch.object(piece_server, "READ_TIMEOUT", 3), \
+                patch.object(piece_server.lt, "read_piece_alert", ReadAlert), ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(reader.piece, 0)
+            end = time.monotonic() + 1
+            while len(calls) < 2 and time.monotonic() < end:
+                time.sleep(.005)
+            self.assertGreaterEqual(len(calls), 2)
+            reader.accept(ReadAlert())
+            self.assertEqual(result.result(timeout=1), good)
+            self.assertFalse(reader.pending)
 
     def test_sparse_file_waits_for_a_hash_verified_piece(self):
         with tempfile.TemporaryDirectory() as tmp:

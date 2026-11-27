@@ -11,8 +11,20 @@ from pathlib import Path, PurePosixPath
 import re
 import socketserver
 import threading
+import time
 
 import libtorrent as lt
+
+
+READ_TIMEOUT = 180
+ALERT_RETRY = 5
+
+
+class PendingPiece:
+    def __init__(self):
+        self.future = Future()
+        self.waiters = 0
+        self.retry_at = time.monotonic() + ALERT_RETRY
 
 
 class PieceWindow:
@@ -118,10 +130,10 @@ class PieceServer:
             if index in self.cache:
                 self.cache.move_to_end(index)
                 return self.cache[index]
-            future = self.pending.get(index)
+            request = self.pending.get(index)
             available = self.handle.have_piece(index)
-            if future is None:
-                future = self.pending[index] = Future()
+            if request is None:
+                request = self.pending[index] = PendingPiece()
                 if available:
                     self.handle.read_piece(index)
                 else:
@@ -132,16 +144,39 @@ class PieceServer:
                 self.handle.set_piece_deadline(index, 0, lt.torrent_handle.alert_when_available)
             if audio and not background and not available:
                 self.audio_window.move(index)
-        return future.result(timeout=180)
+            request.waiters += 1
+        deadline = time.monotonic() + READ_TIMEOUT
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Piece is unavailable")
+                try:
+                    return request.future.result(timeout=min(remaining, ALERT_RETRY))
+                except TimeoutError:
+                    # An availability alert can be lost. Only issue a fresh disk
+                    # read when libtorrent confirms the complete piece is present.
+                    with self.lock:
+                        now = time.monotonic()
+                        if self.pending.get(index) is request and now >= request.retry_at:
+                            request.retry_at = now + ALERT_RETRY
+                            if self.handle.have_piece(index):
+                                self.handle.read_piece(index)
+        finally:
+            with self.lock:
+                request.waiters -= 1
+                if not request.waiters and self.pending.get(index) is request:
+                    del self.pending[index]
 
     def accept(self, alert):
         if not isinstance(alert, lt.read_piece_alert):
             return
         index = alert.piece
         with self.lock:
-            future = self.pending.pop(index, None)
-            if future is None:
+            request = self.pending.pop(index, None)
+            if request is None:
                 return
+            future = request.future
             if alert.ec.value():
                 future.set_exception(OSError(alert.ec.message()))
                 return
@@ -171,8 +206,8 @@ class PieceServer:
     def close(self):
         with self.lock:
             self.closed = True
-            for future in self.pending.values():
-                future.set_exception(OSError("Transfer stopped"))
+            for request in self.pending.values():
+                request.future.set_exception(OSError("Transfer stopped"))
             self.pending.clear()
         self.http.shutdown()
         self.http.server_close()
