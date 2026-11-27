@@ -3,12 +3,13 @@ mod display;
 mod launch;
 mod measure;
 mod paths;
+mod storage_wait;
 
 use std::{env, path::Path, process::ExitCode};
 
 const HELP: &str = "\
 gtaonlinux bind
-gtaonlinux play [--series-s] [--headless] [--auto-start]
+gtaonlinux play [--series-s] [--headless] [--auto-start] [--wait-for-storage]
 gtaonlinux snapshot <running-session-directory>
 gtaonlinux measure <frametime.csv> <first-present> <last-present>
 
@@ -40,11 +41,13 @@ fn cli() -> Result<(), String> {
             let mut headless = false;
             let mut auto_start = false;
             let mut series_s = false;
+            let mut wait_for_storage = false;
             for arg in &args[1..] {
                 match arg.to_str() {
                     Some("--headless") if !headless => headless = true,
                     Some("--auto-start") if !auto_start => auto_start = true,
                     Some("--series-s") if !series_s => series_s = true,
+                    Some("--wait-for-storage") if !wait_for_storage => wait_for_storage = true,
                     _ => return Err(format!("Unexpected play option {arg:?}.\n{HELP}")),
                 }
             }
@@ -52,6 +55,7 @@ fn cli() -> Result<(), String> {
                 headless,
                 auto_start,
                 series_s,
+                wait_for_storage,
             })?;
         }
         _ => return Err(HELP.into()),

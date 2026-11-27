@@ -50,6 +50,8 @@ gtaonlinux play
 
 `play --auto-start` enables the runtime's startup button presses. `play --headless` selects Weston's offscreen backend. `play --series-s` selects the smaller console memory profile and the title's internal upscaler. The default is Series X. Each launch prints the path to a new session directory containing `runtime.log` and, during play, `weston.log`.
 
+When the game runs from the project's verified mount, the launcher starts the game in a dedicated systemd user scope. If a startup read takes longer than 1.75 seconds, it pauses that scope while the storage service finishes the outstanding reads. A wait ends after at most 380 seconds. The first complete row in the presentation log ends this feature for the rest of the session. The desktop, compositor, download and other applications continue running throughout. Use `--wait-for-storage` if the mount is supplied through another path that `findmnt` cannot identify.
+
 ## Check gameplay and frame rate
 
 Capture the game's private compositor while it runs, including on the headless backend. The command prints the PNG path. Check movement, input response and lighting inside and outside buildings. Menus, loading movies and a changing HUD can all produce presentation samples before gameplay.

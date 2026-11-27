@@ -27,6 +27,7 @@ pub enum Mode {
         headless: bool,
         auto_start: bool,
         series_s: bool,
+        wait_for_storage: bool,
     },
 }
 
@@ -136,6 +137,21 @@ fn run_dir(state: &Path) -> Result<PathBuf, String> {
         .join(format!("{}-{}", now.as_millis(), std::process::id()));
     make_dir(&path)?;
     Ok(path)
+}
+
+fn uses_verified_mount(game: &Path) -> bool {
+    Command::new("findmnt")
+        .args(["--noheadings", "--output", "SOURCE", "--target"])
+        .arg(game)
+        .output()
+        .is_ok_and(|result| {
+            result.status.success()
+                && String::from_utf8_lossy(&result.stdout)
+                    .trim()
+                    .split('[')
+                    .next()
+                    == Some("verified-pieces")
+        })
 }
 
 pub fn run(mode: Mode) -> Result<(), String> {
@@ -280,12 +296,21 @@ pub fn run(mode: Mode) -> Result<(), String> {
     }
     let logfile = run.join("runtime.log");
     let log = File::create(&logfile).map_err(|e| e.to_string())?;
-    cmd.stdin(Stdio::null())
-        .stdout(log.try_clone().map_err(|e| e.to_string())?)
-        .stderr(log);
-    let result = cmd
-        .status()
-        .map_err(|e| format!("Could not start bubblewrap: {e}"))?;
+    let streaming = matches!(mode, Mode::Play { wait_for_storage, .. }
+        if wait_for_storage || uses_verified_mount(&paths.game));
+    let result = if streaming {
+        let session = run
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("Invalid session name")?;
+        crate::storage_wait::run(&cmd, &output, log, session, &paths.game)?
+    } else {
+        cmd.stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(|e| e.to_string())?)
+            .stderr(log)
+            .status()
+            .map_err(|e| format!("Could not start bubblewrap: {e}"))?
+    };
     if !result.success() {
         return Err(format!(
             "Runtime stopped with {result}. See {}.",

@@ -2,13 +2,15 @@
 
 import argparse
 from collections import defaultdict
+from contextlib import contextmanager
 import errno
 from functools import lru_cache
 import http.client
+from itertools import count
 import json
 import logging
 import os
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import socket
 import stat
 import threading
@@ -34,6 +36,34 @@ class Remote:
         self.socket_path = socket_path
         self.local = threading.local()
         self.cache = None
+        self.wait_path = str(Path(socket_path).with_name("storage-wait.sock"))
+        self.read_ids = count(time.monotonic_ns())
+
+    @contextmanager
+    def cold_read(self):
+        # The launcher can pause its own scope while this worker waits. A local
+        # game, a cache hit or a session without an observer needs no coordination.
+        pid = getattr(self.local, "reader_pid", None)
+        if not pid:
+            yield
+            return
+        request = f"{next(self.read_ids)} {pid}".encode("ascii")
+        if not hasattr(self.local, "events"):
+            self.local.events = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            self.local.events.settimeout(0.1)
+        events = self.local.events
+        try:
+            events.sendto(b"B " + request, self.wait_path)
+        except OSError:
+            yield
+            return
+        try:
+            yield
+        finally:
+            try:
+                events.sendto(b"E " + request, self.wait_path)
+            except OSError:
+                pass  # The observer may have exited after the first present.
 
     def get(self, path, expected_status, headers=None, expected_range=None):
         for attempt in range(2):
@@ -62,13 +92,14 @@ class Remote:
             stored = self.cache.get(key, end - start + 1)
             if stored is not None:
                 return stored
-        data = self.get(f"/file/{index}", 206, {"Range": f"bytes={start}-{end}"},
-                        f"bytes {start}-{end}/{size}")
-        if len(data) != end - start + 1:
-            raise OSError("Short read from storage")
-        if self.cache:
-            self.cache.put(key, data)
-        return data
+        with self.cold_read():
+            data = self.get(f"/file/{index}", 206, {"Range": f"bytes={start}-{end}"},
+                            f"bytes {start}-{end}/{size}")
+            if len(data) != end - start + 1:
+                raise OSError("Short read from storage")
+            if self.cache:
+                self.cache.put(key, data)
+            return data
 
 
 BLOCK_SIZE = 1 << 20
@@ -156,7 +187,17 @@ class VerifiedMount(llfuse.Operations):
         if inode not in self.files:
             raise llfuse.FUSEError(errno.EISDIR)
         self.sequence += 1
-        self.handles[self.sequence] = (inode, ctx.pid)
+        pid = ctx.pid
+        if self.trace:
+            try:
+                arguments = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+                if (any(arg.endswith(b"/storage/warm.py") or arg.rsplit(b"/", 1)[-1] == b"gta-storage-warm"
+                        for arg in arguments) or
+                        (arguments[0].rsplit(b"/", 1)[-1] == b"rpf-headers" and b"warm" in arguments[1:2])):
+                    pid = None
+            except OSError:
+                pass
+        self.handles[self.sequence] = (inode, pid)
         return self.sequence
 
     def release(self, fh):
@@ -167,7 +208,7 @@ class VerifiedMount(llfuse.Operations):
         index, length = self.files[inode]
         end = min(length, off + size)
         parts = []
-        if self.trace and off < end:
+        if self.trace and pid is not None and off < end:
             first, last = off // BLOCK_SIZE, (end - 1) // BLOCK_SIZE
             for block in range(first, last + 1):
                 key = (pid, index, block)
@@ -176,6 +217,7 @@ class VerifiedMount(llfuse.Operations):
                     self.trace.write(json.dumps([time.time_ns(), pid, self.names[index],
                                                  block * BLOCK_SIZE, off, end - off]) + "\n")
         with llfuse.lock_released:
+            self.remote.local.reader_pid = pid
             try:
                 while off < end:
                     start = off // BLOCK_SIZE * BLOCK_SIZE
@@ -186,6 +228,8 @@ class VerifiedMount(llfuse.Operations):
             except (OSError, http.client.HTTPException) as error:
                 logging.error("Read unavailable for file %d at %d: %s", index, off, error)
                 raise llfuse.FUSEError(errno.EIO)
+            finally:
+                self.remote.local.reader_pid = None
         return b"".join(parts)
 
     def statfs(self, ctx):
