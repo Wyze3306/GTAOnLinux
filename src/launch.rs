@@ -398,6 +398,7 @@ pub fn run(mode: Mode) -> Result<(), String> {
         ("VICTORY_OVERLAY", "0"),
         ("VICTORY_OCEAN_READBACK", "1"),
         ("VICTORY_FRAMETIME_DUMP", r"Z:\run-output\frametime.csv"),
+        ("VICTORY_FRAMETIME_SAMPLES", "1"),
         ("VICTORY_OUTPUT", "1280x720"),
         ("VICTORY_FRAME_INTERVAL_MS", "16.667"),
     ] {

@@ -3,10 +3,11 @@ set -eu
 
 work=$1
 revision=$2
-directory="$work/geometry-1315-v2"
+variant=$3
+shift 3
+test "$#" -gt 0
+directory="$work/$variant"
 source_dir="$directory/source"
-patch_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-patch="$patch_dir/geometry-1315-a445308.patch"
 mkdir -p -- "$directory"
 exec 8>"$directory/source.lock"
 flock 8
@@ -23,7 +24,7 @@ if [ -n "$local_base" ]; then
     origin=$(realpath -e -- "$local_base")
     if [ "$(git --no-optional-locks -C "$origin" rev-parse HEAD)" != "$revision" ] ||
        [ -n "$(git --no-optional-locks -C "$origin" status --porcelain -- third_party/victory)" ]; then
-        echo "Geometry builds require a clean source checkout at $revision." >&2
+        echo "A patched build requires a clean source checkout at $revision." >&2
         exit 1
     fi
 fi
@@ -34,24 +35,23 @@ if [ ! -e "$source_dir" ]; then
     git -C "$fresh" sparse-checkout set third_party/victory
     git -C "$fresh" fetch --depth 1 --no-tags "$origin" "$revision"
     git -C "$fresh" checkout -q --detach FETCH_HEAD
-    git -C "$fresh" apply --index --whitespace=error "$patch"
+    git -C "$fresh" apply --index --whitespace=error "$@"
     mv -T -- "$fresh" "$source_dir"
 fi
 
-# Reversing the exact patch in a temporary index must recover the pinned tree.
-# Verify staged, unstaged and untracked files on every reuse.
+# Rebuild the expected index from the pin, independently of the working tree.
 if [ "$(git --no-optional-locks -C "$source_dir" rev-parse HEAD)" != "$revision" ] ||
    ! git --no-optional-locks -C "$source_dir" diff --quiet -- third_party/victory ||
    [ -n "$(git --no-optional-locks -C "$source_dir" ls-files --others --exclude-standard -- third_party/victory)" ]; then
-    echo "The geometry worktree differs from the prepared variant at $source_dir." >&2
+    echo "The worktree differs from the prepared variant at $source_dir." >&2
     exit 1
 fi
 tree=$(git -C "$source_dir" write-tree)
 export GIT_INDEX_FILE="$temp/index"
-git -C "$source_dir" read-tree "$tree"
-git -C "$source_dir" -c core.sparseCheckout=false apply --cached --reverse --whitespace=error "$patch"
-if ! git -C "$source_dir" diff --cached --quiet "$revision" -- third_party/victory; then
-    echo "The geometry index contains changes outside the expected patch." >&2
+git -C "$source_dir" read-tree "$revision"
+git -C "$source_dir" -c core.sparseCheckout=false apply --cached --whitespace=error "$@"
+if [ "$(git -C "$source_dir" write-tree)" != "$tree" ]; then
+    echo "The source index differs from the selected patches." >&2
     exit 1
 fi
 printf '%s\n' "$source_dir"

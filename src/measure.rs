@@ -1,6 +1,8 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek};
 use std::path::Path;
+
+mod samples;
 
 // AnyXboxX a4453083ad, third_party/victory/crates/victory-gpu/src/frametime.rs.
 const HEADER: &str = concat!(
@@ -17,7 +19,14 @@ const HEADER: &str = concat!(
 pub fn measure(path: &Path, first_frame: u64, last_frame: u64) -> Result<String, String> {
     let file =
         File::open(path).map_err(|error| format!("Could not open {} ({error})", path.display()))?;
-    summarize(BufReader::new(file), first_frame, last_frame)
+    let mut reader = BufReader::new(file);
+    let sampled = samples::detected(&mut reader)?;
+    reader.rewind().map_err(|error| error.to_string())?;
+    if sampled {
+        samples::measure(reader, first_frame, last_frame)
+    } else {
+        summarize(reader, first_frame, last_frame)
+    }
 }
 
 // The writer rounds times to three decimal places in milliseconds.

@@ -1,0 +1,234 @@
+--- a/third_party/victory/crates/victory-gpu/src/frametime.rs
++++ b/third_party/victory/crates/victory-gpu/src/frametime.rs
+@@ -8,6 +8,10 @@
+ //! `<cache>\frametime.csv` (the app points this at Victory's cache folder;
+ //! `%TEMP%\victory-frametime.csv` if it did not). The file is truncated at
+ //! the first row.
++//! With `VICTORY_FRAMETIME_SAMPLES=1`, each complete summary is followed by
++//! a comment containing the monotonic microseconds since the first successful
++//! present. The title's frame token is independent of the present ordinal.
++//! An orderly return writes the last partial group and an end marker.
+ //! This is deliberately release-buildable (no `diagnostics` feature): the
+ //! frames it is meant to explain are the slow ones.
+ 
+@@ -38,7 +42,63 @@
+ 
+ /// When the previous present happened and how long the frames since the
+ /// last summary took (microseconds, and a count).
+-static LAST: Mutex<Option<Instant>> = Mutex::new(None);
++struct Clock {
++    previous: Option<Instant>,
++    origin: Option<Instant>,
++    presents: u64,
++    pending: Vec<u64>,
++}
++
++static CLOCK: Mutex<Clock> = Mutex::new(Clock {
++    previous: None,
++    origin: None,
++    presents: 0,
++    pending: Vec::new(),
++});
++
++fn sample_enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMETIME_SAMPLES").as_deref() == Some(std::ffi::OsStr::new("1")))
++}
++
++pub(crate) struct PresentSamples {
++    first: u64,
++    times_us: Vec<u64>,
++    pub(crate) interval: (f64, f64, u64),
++}
++
++impl Clock {
++    fn take_samples(&mut self) -> Option<PresentSamples> {
++        if self.pending.is_empty() {
++            return None;
++        }
++        let count = self.pending.len();
++        Some(PresentSamples {
++            first: self.presents - count as u64 + 1,
++            times_us: std::mem::replace(&mut self.pending, Vec::with_capacity(count)),
++            interval: take_interval(),
++        })
++    }
++}
++
++/// Freeze the group on the presenting thread, before its summary is queued.
++pub(crate) fn take_samples() -> Option<PresentSamples> {
++    if !sample_enabled() {
++        return None;
++    }
++    CLOCK.lock().unwrap_or_else(|e| e.into_inner()).take_samples()
++}
++
++fn write_samples(out: &mut impl Write, kind: &str, samples: &PresentSamples) -> std::io::Result<()> {
++    let mut line = Vec::with_capacity(40 + samples.times_us.len() * 12);
++    write!(line, "# present_us,{kind},{}", samples.first)?;
++    for t in &samples.times_us {
++        write!(line, ",{t}")?;
++    }
++    line.push(b'\n');
++    out.write_all(&line)
++}
++
+ static MAX_US: AtomicU64 = AtomicU64::new(0);
+ static SUM_US: AtomicU64 = AtomicU64::new(0);
+ static COUNT: AtomicU64 = AtomicU64::new(0);
+@@ -324,9 +384,14 @@
+     if !enabled() {
+         return;
+     }
++    let mut clock = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+     let now = Instant::now();
+-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+-    if let Some(previous) = *last {
++    if sample_enabled() {
++        let start = *clock.origin.get_or_insert(now);
++        clock.presents += 1;
++        clock.pending.push(u64::try_from(now.duration_since(start).as_micros()).unwrap_or(u64::MAX));
++    }
++    if let Some(previous) = clock.previous {
+         let micros = u64::try_from(now.duration_since(previous).as_micros()).unwrap_or(u64::MAX);
+         MAX_US.fetch_max(micros, Ordering::Relaxed);
+         let mut cur = SUM_US.load(Ordering::Relaxed);
+@@ -339,7 +404,7 @@
+         }
+         COUNT.fetch_add(1, Ordering::Relaxed);
+     }
+-    *last = Some(now);
++    clock.previous = Some(now);
+ }
+ 
+ /// The worst and average frame in the interval, in milliseconds, and how
+@@ -445,7 +510,7 @@
+ }
+ 
+ /// Appends `r` when the dump is on.
+-pub(crate) fn record(r: &Row) {
++pub(crate) fn record(r: &Row, samples: Option<&PresentSamples>) {
+     let Some(file) = file() else {
+         return;
+     };
+@@ -453,13 +518,69 @@
+         .duration_since(std::time::UNIX_EPOCH)
+         .map_or(0, |d| d.as_millis());
+     let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+-    let _ = write_row(&mut *file, t_ms, r);
+-    let _ = file.flush();
++    let written = write_row(&mut *file, t_ms, r).and_then(|()| {
++        if let Some(batch) = samples {
++            write_samples(&mut *file, "full", batch)?;
++        }
++        file.flush()
++    });
++    if let Err(error) = written {
++        tracing::warn!(%error, "could not write frametime data");
++    }
++}
++
++/// Drain the meter worker's queued rows and label the partial tail on an orderly return.
++#[cfg(windows)]
++pub struct SampleGuard;
++
++#[cfg(windows)]
++impl Drop for SampleGuard {
++    fn drop(&mut self) {
++        if !sample_enabled() || !enabled() {
++            return;
++        }
++        let (total, tail) = {
++            let mut clock = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
++            (clock.presents, clock.take_samples())
++        };
++        if total == 0 {
++            return;
++        }
++        let (done, wait) = std::sync::mpsc::channel();
++        crate::host::meter_lines(move || {
++            if let Some(file) = file() {
++                let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
++                let written = (|| -> std::io::Result<()> {
++                    if let Some(batch) = tail {
++                        write_samples(&mut *file, "tail", &batch)?;
++                    }
++                    writeln!(file, "# present_end,{total}")?;
++                    file.flush()
++                })();
++                if let Err(error) = written {
++                    tracing::warn!(%error, "could not finish frametime samples");
++                }
++            }
++            let _ = done.send(());
++        });
++        // A stalled diagnostic destination must not prevent the title from closing.
++        if wait.recv_timeout(std::time::Duration::from_secs(3)).is_err() {
++            tracing::warn!("frametime samples ended before the meter worker finished");
++        }
++    }
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn sample_batch_keeps_first_present_and_subsequent_elapsed_microseconds() {
++        let batch = PresentSamples { first: 3, times_us: vec![16000, 31500], interval: (0.0, 0.0, 0) };
++        let mut output = Vec::new();
++        write_samples(&mut output, "tail", &batch).unwrap();
++        assert_eq!(output, b"# present_us,tail,3,16000,31500\n");
++    }
+ 
+     #[test]
+     fn summarize_interval_handles_empty_single_spike_and_large_totals() {
+--- a/third_party/victory/crates/victory-gpu/src/host.rs
++++ b/third_party/victory/crates/victory-gpu/src/host.rs
+@@ -9380,7 +9380,7 @@
+ /// unless `=0`: by the presenting thread, as before). Their counters are
+ /// taken a moment later than the frames they are divided by; they are only
+ /// logged. Never waits: the thread takes them in order.
+-fn meter_lines(lines: impl FnOnce() + Send + 'static) {
++pub(crate) fn meter_lines(lines: impl FnOnce() + Send + 'static) {
+     // Read here: whether the meter's lines of every 5 s leave the presenting thread.
+     static ON: OnceLock<bool> = OnceLock::new();
+     let on = *ON.get_or_init(|| std::env::var("VICTORY_METER_THREAD").as_deref() != Ok("0"));
+@@ -9493,6 +9493,7 @@
+         }
+         #[cfg(feature = "diagnostics")]
+         let copy_stats_frames = if five { std::mem::take(&mut self.copy_stats_frames) as f64 } else { 0.0 };
++        let samples = crate::frametime::take_samples();
+         meter_lines(move || {
+             // Of a frame, ms preparing submissions and ms waiting for the GPU.
+             let [cpu, gpu] = [0, 1].map(|i| {
+@@ -9590,7 +9591,9 @@
+             // worst and mean frame timed at each present. Empty cell on this base: `cpu_pct`
+             // (the process's share of the machine is not measured here). `gpu_pct` is
+             // `gpu / ms` as on the Neptune base, `ram_mb` the working set (`ram_sample`).
+-            let (frame_ms_max, frame_ms_avg, _timed) = crate::frametime::take_interval();
++            let (frame_ms_max, frame_ms_avg, _timed) = samples
++                .as_ref()
++                .map_or_else(crate::frametime::take_interval, |batch| batch.interval);
+             crate::frametime::record(&crate::frametime::Row {
+                 frame: crate::frame::current(),
+                 frames,
+@@ -9628,7 +9631,7 @@
+                 depth_planes: planes,
+                 ram_mb: ram_sample().map_or(0.0, |s| s.0 as f64 / (1024.0 * 1024.0)),
+                 cpu_pct: None,
+-            });
++            }, samples.as_ref());
+             if !five {
+                 return;
+             }
+--- a/third_party/victory/apps/victory/src/run.rs
++++ b/third_party/victory/apps/victory/src/run.rs
+@@ -53,6 +53,7 @@
+     // A title that relaunched itself: the old process must be gone first.
+     victory_hle::modules::lifecycle::wait_for_previous();
+     let cfg = victory_core::Config::load()?;
++    let _sample_guard = victory_gpu::frametime::SampleGuard;
+     // `VICTORY_FRAMETIME_DUMP=1`: write beside the rest of Victory's cache.
+     if std::env::var_os("VICTORY_FRAMETIME_DUMP").is_some_and(|v| v.to_str() == Some("1")) {
+         victory_gpu::frametime::use_dump_path(cfg.cache_dir.join("frametime.csv"));

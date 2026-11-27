@@ -2,12 +2,20 @@
 set -eu
 
 variant=
-if [ "${1:-}" = --geometry-1315 ]; then
-    variant=geometry-1315-v2
+geometry=
+timings=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --geometry-1315) geometry=1 ;;
+        --frame-times) timings=1 ;;
+        --) shift; break ;;
+        --*) echo "Unknown build option $1" >&2; exit 2 ;;
+        *) break ;;
+    esac
     shift
-fi
+done
 if [ "$#" -ne 2 ]; then
-    echo "Usage: build-runtime [--geometry-1315] WORK_DIRECTORY RUNTIME_DIRECTORY" >&2
+    echo "Usage: build-runtime [--geometry-1315] [--frame-times] WORK_DIRECTORY RUNTIME_DIRECTORY" >&2
     exit 2
 fi
 
@@ -17,9 +25,18 @@ target=x86_64-pc-windows-gnu
 mkdir -p -- "$1" "$2"
 work=$(realpath -- "$1")
 runtime=$(realpath -- "$2")
+project=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+set --
+if [ -n "$geometry" ]; then
+    variant=geometry-1315-v2
+    set -- "$project/patches/geometry-1315-a445308.patch"
+fi
+if [ -n "$timings" ]; then
+    variant=${variant:+$variant-}frame-times-v1
+    set -- "$@" "$project/patches/frame-times.patch"
+fi
 if [ -n "$variant" ]; then
-    project=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-    source_dir=$("$project/patches/prepare-geometry-1315" "$work" "$revision")
+    source_dir=$("$project/patches/prepare-runtime" "$work" "$revision" "$variant" "$@")
     target_dir="$work/$variant/target-windows"
     export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
     runtime="$runtime/$variant"

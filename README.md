@@ -73,7 +73,9 @@ gtaonlinux snapshot /path/to/active-session
 gtaonlinux measure /path/to/session/output/frametime.csv FIRST_PRESENT LAST_PRESENT
 ```
 
-Use a visually confirmed gameplay interval. Present numbers start at 1. Each CSV row covers a group of presents. The measurement reports the number of images, total duration, weighted mean FPS and the worst recorded interval. The tool reports the valid boundaries if a selection splits a row. The upstream CSV does not retain every individual frame time.
+Use a visually confirmed gameplay interval. Present numbers start at 1. With the standard upstream runtime, each CSV row covers a group of presents. The measurement reports the number of frames, duration, weighted mean FPS and worst recorded interval. The tool reports the row's boundaries when a selection splits it.
+
+For individual frame times, build the runtime with `scripts/build-runtime --frame-times "$BUILD_ROOT" "$INSTALL_ROOT"`. Select `$INSTALL_ROOT/frame-times-v1` as the runtime and place the same graphics DLLs there. The option can be combined with `--geometry-1315`, which installs in `$INSTALL_ROOT/geometry-1315-v2-frame-times-v1`. It preserves the shader cache keys of the corresponding renderer. The same `measure` command then accepts any two successful presents and reports the median, p95, p99 and longest interval. `FIRST_PRESENT` and `LAST_PRESENT` bound the elapsed time between their two timestamps. An orderly exit saves the final partial group. After an abrupt stop, only complete timestamp records are available.
 
 During an `--auto-start` test, the runtime also accepts input in `output/input.txt` in the session directory. Each line contains a key and a hold duration in seconds, such as `W 1.0` or `Esc 0.2`. Write a temporary file in that directory and rename it to `input.txt` to submit the complete input. Take captures before and after the input to verify that the game responds.
 

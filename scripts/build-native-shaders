@@ -37,7 +37,7 @@ exec 9>"$stage/build.lock"
 flock 9
 
 if [ -n "$variant" ]; then
-    checkout=$("$project/patches/prepare-geometry-1315" "$work" "$revision")
+    checkout=$("$project/patches/prepare-runtime" "$work" "$revision" "$variant" "$project/patches/geometry-1315-a445308.patch")
 else
     checkout=${ANYXBOXX_SOURCE:-"$work/AnyXboxX-$revision"}
     if [ ! -d "$checkout" ] && [ -z "${ANYXBOXX_SOURCE:-}" ]; then
