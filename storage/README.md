@@ -71,9 +71,11 @@ Close the game before stopping the mount. The receiver writes a resume checkpoin
 ```sh
 systemctl --user stop gtaonlinux-piece-warm.service || true
 systemctl --user stop gtaonlinux-index-warm.service 2>/dev/null || true
+systemctl --user stop gtaonlinux-index-warm-levels.service 2>/dev/null || true
 systemctl --user stop gtaonlinux-piece-lookahead.service
 systemctl --user stop gtaonlinux-piece-mount.service gtaonlinux-piece-tunnel.service
 ssh "$SERVER" 'systemctl --user stop gtaonlinux-audio-index.service 2>/dev/null || true'
+ssh "$SERVER" 'systemctl --user stop gtaonlinux-levels-index.service 2>/dev/null || true'
 ssh "$SERVER" 'systemctl --user stop gtaonlinux-fetch.service'
 ```
 
@@ -89,14 +91,15 @@ install -m 700 target/release/rpf-headers storage/index-box.sh "$STORE/kit/"
 install -m 600 storage/index_ranges.py "$STORE/kit/"
 ```
 
-On the PC, start the mount, then the index. The scanner inspects available, verified 4 MiB windows at up to 32 MiB/s. It records only numeric offsets. Two readers warm up to 2,048 one-MiB blocks inside the configured cache.
+On the PC, start the mount, then choose the archives to scan. Each index reads verified 4 MiB windows and records numeric offsets. The audio scan reads up to 32 MiB/s. Each additional archive has its own service, reads up to 8 MiB/s and keeps a separate index. Two readers per archive warm up to 2,048 one-MiB blocks in the shared cache.
 
 The mount also keeps up to 32 MiB of verified archive directory pages in RAM. Reading a verified block with a page-aligned RPF header warms up to 32 KiB starting at that header. Short, repeated directory reads can then return directly from memory. An unverified or missing page follows the normal verified storage path.
 
 ```sh
 cargo build --release --bin rpf-headers
 ./storage/start-index.sh "$SERVER" "$REMOTE_STORE" "$MOUNT" audio.rpf "$PWD/target/release/rpf-headers"
-journalctl --user -u gtaonlinux-index-warm -n 10
+./storage/start-index.sh "$SERVER" "$REMOTE_STORE" "$MOUNT" levels.rpf "$PWD/target/release/rpf-headers"
+journalctl --user -u gtaonlinux-index-warm -u gtaonlinux-index-warm-levels -n 10
 ```
 
 To check rejection of sparse or corrupted pieces and reading a completed transfer after a restart, run the test on a machine with Debian's `python3-libtorrent`. It builds its own private torrent locally.
