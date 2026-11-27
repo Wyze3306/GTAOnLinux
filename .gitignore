@@ -1,0 +1,11 @@
+/target/
+*.torrent
+*.exe
+*.dll
+*.rpf
+*.xvd
+*.ttpf
+*.log
+/Game/
+/Launcher/
+__pycache__/
