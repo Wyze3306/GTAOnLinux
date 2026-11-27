@@ -1,0 +1,84 @@
+"""Bounded single-writer disk cache of verified file blocks."""
+
+from collections import OrderedDict
+import fcntl
+from hashlib import sha256
+import logging
+import os
+from pathlib import Path
+import re
+import tempfile
+import threading
+
+
+class BlockCache:
+    def __init__(self, directory, limit, content_id):
+        if not re.fullmatch(r"[0-9a-f]{40}", content_id):
+            raise ValueError("Invalid torrent identity")
+        self.root = Path(directory)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.owner = (self.root / "writer.lock").open("a")
+        fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.limit = limit
+        self.content_id = content_id
+        self.lock = threading.Lock()
+        self.entries = OrderedDict()
+        self.bytes = 0
+        for path in self.root.glob("writing-*.tmp"):
+            path.unlink()
+        paths = (p for p in self.root.glob("*.blk") if re.fullmatch(r"[0-9a-f]{40}-\d+-\d+\.blk", p.name))
+        for path in sorted(paths, key=lambda p: p.stat().st_mtime_ns):
+            size = path.stat().st_size
+            self.entries[path.name] = size
+            self.bytes += size
+        self.trim(0)
+
+    def key(self, index, offset):
+        return f"{self.content_id}-{index}-{offset}.blk"
+
+    def discard(self, name):
+        (self.root / name).unlink(missing_ok=True)
+        self.bytes -= self.entries.pop(name, 0)
+
+    def trim(self, incoming):
+        while self.entries and self.bytes + incoming > self.limit:
+            self.discard(next(iter(self.entries)))
+
+    def get(self, key, length):
+        with self.lock:
+            if key not in self.entries:
+                return None
+            try:
+                blob = (self.root / key).read_bytes()
+            except OSError:
+                return None
+            data = blob[32:]
+            if len(data) == length and sha256(data).digest() == blob[:32]:
+                self.entries.move_to_end(key)
+                return data
+            self.discard(key)
+            logging.warning("Discarded corrupt cache block %s", key)
+            return None
+
+    def put(self, key, data):
+        length = len(data) + 32
+        if length > self.limit:
+            return
+        with self.lock:
+            if key in self.entries:
+                return
+            temporary = None
+            try:
+                self.trim(length)
+                with tempfile.NamedTemporaryFile(dir=self.root, prefix="writing-", suffix=".tmp", delete=False) as f:
+                    temporary = Path(f.name)
+                    f.write(sha256(data).digest())
+                    f.write(data)
+                os.replace(temporary, self.root / key)
+                self.entries[key] = length
+                self.bytes += length
+            except OSError as error:
+                logging.warning("Disk cache write unavailable: %s", error)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)

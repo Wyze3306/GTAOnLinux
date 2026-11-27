@@ -142,6 +142,16 @@ pub fn run(mode: Mode) -> Result<(), String> {
             return Err(format!("Missing runtime component {}.", file.display()));
         }
     }
+    if let Some(helper) = &paths.storage_start
+        && !paths.game.join(TITLE).is_file()
+    {
+        let status = Command::new(helper)
+            .status()
+            .map_err(|e| format!("Cannot start game storage with {}: {e}", helper.display()))?;
+        if !status.success() {
+            return Err(format!("Game storage failed to start: {status}"));
+        }
+    }
     verify_title(&paths.game)?;
     if matches!(mode, Mode::Play { .. }) {
         for name in ["levels.rpf", "shaders.rpf"] {

@@ -2,7 +2,7 @@
 
 Run the Xbox Series 1.0.2.1 build of Grand Theft Auto VI on a Linux PC using the Rust VIctory runtime from AnyXboxX. Wine runs the game's x86-64 code on the CPU. DXVK and vkd3d-proton connect the runtime to Vulkan.
 
-The launcher requests **1280 × 720 at 60 Hz** and records presentation timings. Gameplay, lighting and sustained frame rate must be checked on the target machine. The runtime is experimental. [Upstream Linux results](https://github.com/LooperSalty/AnyXboxX/blob/a4453083ad6563ca50efcefead1eaa7a2aaaa12b/docs/running-gta6.md#on-linux-proton-amd)
+The launcher requests **1280 × 720 at 60 Hz** and records presentation timings. The runtime is experimental. The local run record tracks the last observed startup stage, rendered frames and hardware. [Local run record](docs/validation.md) · [Upstream Linux results](https://github.com/LooperSalty/AnyXboxX/blob/a4453083ad6563ca50efcefead1eaa7a2aaaa12b/docs/running-gta6.md#on-linux-proton-amd)
 
 ## Install
 
@@ -36,6 +36,8 @@ cache=/path/to/large-volume/gtaonlinux-shader-cache
 ```
 
 The optional `state` path defaults to `$XDG_DATA_HOME/gtaonlinux/state` or `~/.local/share/gtaonlinux/state`. Keep the Wine prefix on a Linux filesystem. The cache and game can use separate volumes. `GTAONLINUX_CONFIG` selects another configuration.
+
+For a remote installation, `storage_start` can point to an executable you configure to run the storage start command. The launcher invokes it when the game executable is unavailable.
 
 ## Run
 

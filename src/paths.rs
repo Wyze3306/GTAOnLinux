@@ -9,6 +9,7 @@ pub struct Paths {
     pub runtime: PathBuf,
     pub state: PathBuf,
     pub cache: PathBuf,
+    pub storage_start: Option<PathBuf>,
 }
 
 fn xdg(variable: &str, fallback: &str) -> Result<PathBuf, String> {
@@ -35,7 +36,7 @@ impl Paths {
             }
             let error = || {
                 format!(
-                    "Expected one absolute path for game, runtime, state or cache at {}:{}.",
+                    "Invalid path setting (unknown, duplicate or relative) at {}:{}.",
                     config.display(),
                     i + 1
                 )
@@ -43,8 +44,10 @@ impl Paths {
             let (key, path) = line.split_once('=').ok_or_else(error)?;
             let key = key.trim();
             let path = PathBuf::from(path.trim());
-            if !matches!(key, "game" | "runtime" | "state" | "cache")
-                || !path.is_absolute()
+            if !matches!(
+                key,
+                "game" | "runtime" | "state" | "cache" | "storage_start"
+            ) || !path.is_absolute()
                 || values.insert(key, path).is_some()
             {
                 return Err(error());
@@ -68,6 +71,7 @@ impl Paths {
             runtime,
             state,
             cache,
+            storage_start: values.remove("storage_start"),
         })
     }
 }
