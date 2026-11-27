@@ -95,6 +95,8 @@ On the PC, start the mount, then choose the archives to scan. Each index reads v
 
 The mount also keeps up to 32 MiB of verified archive directory pages in RAM. Reading a verified block with a page-aligned RPF header warms up to 32 KiB starting at that header. Short, repeated directory reads can then return directly from memory. An unverified or missing page follows the normal verified storage path.
 
+Small reads in the first 32 KiB of a TTDB table use the verified bytes that the title actually requested. An existing local block can satisfy them. A cold table header can therefore arrive as soon as its own torrent piece is complete, even when the remainder of the first MiB extends into a missing piece. Complete header pages share the bounded memory cache.
+
 ```sh
 cargo build --release --bin rpf-headers
 ./storage/start-index.sh "$SERVER" "$REMOTE_STORE" "$MOUNT" audio.rpf "$PWD/target/release/rpf-headers"

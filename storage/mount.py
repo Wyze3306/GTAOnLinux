@@ -36,19 +36,23 @@ class StorageStalled(OSError):
 
 
 class RpfHeaders:
-    """Keep the short directory reads from verified archive blocks in RAM."""
+    """Keep verified RPF directory pages and TTDB header pages in bounded RAM."""
 
     PAGE = 4096
     SPAN = 8 * PAGE
 
     def __init__(self, max_pages=8192):
         self.archives = set()
+        self.tables = set()
         self.pages = OrderedDict()
         self.max_pages = max_pages
         self.lock = threading.Lock()
 
     def remember(self, index, start, data):
-        if index in self.archives:
+        if index in self.tables and start == 0:
+            # A complete first block can also serve future short table reads.
+            self.remember_table(index, start, data[:self.SPAN], len(data))
+        elif index in self.archives:
             chunks = {}
             offset = data.find(b"9FPR")
             while offset >= 0:
@@ -56,17 +60,37 @@ class RpfHeaders:
                     for pos in range(offset, min(len(data), offset + self.SPAN), self.PAGE):
                         chunks[index, start + pos] = data[pos:pos + self.PAGE]
                 offset = data.find(b"9FPR", offset + 4)
-            if chunks:
-                with self.lock:
-                    for key, page in chunks.items():
-                        self.pages[key] = page
-                        self.pages.move_to_end(key)
-                    while len(self.pages) > self.max_pages:
-                        self.pages.popitem(last=False)
+            self.store(chunks)
         return data
 
+    def store(self, chunks):
+        if chunks:
+            with self.lock:
+                for key, page in chunks.items():
+                    self.pages[key] = page
+                    self.pages.move_to_end(key)
+                while len(self.pages) > self.max_pages:
+                    self.pages.popitem(last=False)
+
+    def table_header(self, index, start, end):
+        return index in self.tables and 0 <= start < end <= self.SPAN
+
+    def remember_table(self, index, start, data, size):
+        # Cache only whole pages (including the actual last page of a file).
+        # An unaligned request still returns its exact verified bytes.
+        first = (start + self.PAGE - 1) // self.PAGE * self.PAGE
+        end = min(start + len(data), self.SPAN)
+        chunks = {}
+        for pos in range(first, end, self.PAGE):
+            length = min(self.PAGE, size - pos)
+            if pos + length <= end:
+                chunks[index, pos] = data[pos - start:pos - start + length]
+        self.store(chunks)
+
     def read(self, index, start, end):
-        if index not in self.archives or not 0 < end - start <= self.SPAN:
+        if not 0 < end - start <= self.SPAN:
+            return None
+        if index not in self.archives and not self.table_header(index, start, end):
             return None
         chunks = []
         with self.lock:
@@ -185,25 +209,45 @@ class Remote:
                 if failures >= 2 or isinstance(error, StorageStalled):
                     raise
 
-    @lru_cache(maxsize=16)
-    def block(self, index, start, size):
-        end = min(size, start + BLOCK_SIZE) - 1
-        key = self.cache.key(index, start) if self.cache else None
+    def cached_block(self, index, start, size):
         if self.cache:
-            stored = self.cache.get(key, end - start + 1)
+            stored = self.cache.get(self.cache.key(index, start), min(size - start, BLOCK_SIZE))
             if stored is not None:
                 return self.headers.remember(index, start, stored)
-        headers = {"Range": f"bytes={start}-{end}"}
+
+    def verified_range(self, index, start, end, size, progress):
+        interval = f"{start}-{end - 1}"
+        headers = {"Range": f"bytes={interval}"}
         if getattr(self.local, "reader_pid", None):
             headers["X-Storage-Wait"] = "1"
         else:
             headers["X-Read-Ahead"] = "1"
+        data = self.get(f"/file/{index}", 206, headers, f"bytes {interval}/{size}", progress)
+        if len(data) != end - start:
+            raise OSError("Short read from storage")
+        return data
+
+    def header(self, index, start, end, size):
+        pages = self.headers.read(index, start, end)
+        if pages is not None or not self.headers.table_header(index, start, end):
+            return pages
+        block = self.cached_block(index, 0, size)
+        if block is not None:
+            return block[start:end]
         with self.cold_read() as progress:
-            data = self.get(f"/file/{index}", 206, headers, f"bytes {start}-{end}/{size}", progress)
-            if len(data) != end - start + 1:
-                raise OSError("Short read from storage")
+            data = self.verified_range(index, start, end, size, progress)
+            self.headers.remember_table(index, start, data, size)
+            return data
+
+    @lru_cache(maxsize=16)
+    def block(self, index, start, size):
+        stored = self.cached_block(index, start, size)
+        if stored is not None:
+            return stored
+        with self.cold_read() as progress:
+            data = self.verified_range(index, start, min(size, start + BLOCK_SIZE), size, progress)
             if self.cache:
-                self.cache.put(key, data)
+                self.cache.put(self.cache.key(index, start), data)
             return self.headers.remember(index, start, data)
 
 
@@ -252,6 +296,8 @@ class VerifiedMount(llfuse.Operations):
             self.names[index] = name
             if path.suffix.lower() == ".rpf":
                 remote.headers.archives.add(index)
+            elif path.suffix.lower() == ".ttpf" and "ttdb" in path.parts:
+                remote.headers.tables.add(index)
             self.total_bytes += size
             next_inode += 1
 
@@ -326,9 +372,7 @@ class VerifiedMount(llfuse.Operations):
         with llfuse.lock_released:
             self.remote.local.reader_pid = pid
             try:
-                # Cold reads and larger requests still use whole verified blocks.
-                # Warmers read each block normally and populate these same pages.
-                cached = self.remote.headers.read(index, off, end)
+                cached = self.remote.header(index, off, end, length)
                 if cached is not None:
                     return cached
                 while off < end:

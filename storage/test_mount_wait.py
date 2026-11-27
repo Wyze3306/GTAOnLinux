@@ -1,13 +1,103 @@
 """Exercise cold read notifications on the PC with python3-llfuse installed."""
 
 import os
+from http.server import BaseHTTPRequestHandler
+import json
 from pathlib import Path
 import socket
+import socketserver
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from mount import Remote, RpfHeaders, StorageStalled, TransferProgress
+from block_cache import BlockCache
+from mount import BLOCK_SIZE, Remote, RpfHeaders, StorageStalled, TransferProgress, VerifiedMount
+
+
+class TableHeaderTest(unittest.TestCase):
+    def test_verified_first_page_is_readable_while_the_next_piece_is_missing(self):
+        first = bytes(range(256)) * 16
+        requests = []
+        class Source(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                if self.path == "/manifest":
+                    body = json.dumps({"files": [[3, "data/ttdb/ui/table.ttpf", BLOCK_SIZE]]}).encode()
+                    self.send_response(200)
+                else:
+                    span = self.headers["Range"]
+                    requests.append((span, self.headers.get("X-Storage-Wait")))
+                    if span == "bytes=0-4095":
+                        body = first
+                        self.send_response(206)
+                        self.send_header("Content-Range", f"bytes 0-4095/{BLOCK_SIZE}")
+                    else:
+                        body = b""
+                        self.send_response(503)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "pieces.sock")
+            with socketserver.ThreadingUnixStreamServer(path, Source) as server:
+                server.daemon_threads = True
+                serving = threading.Thread(target=server.serve_forever, daemon=True)
+                serving.start()
+                remote = Remote(path)
+                self.addCleanup(remote.block.cache_clear)
+                try:
+                    VerifiedMount(remote)
+                    remote.local.reader_pid = os.getpid()
+                    self.assertEqual(remote.header(3, 0, 4096, BLOCK_SIZE), first)
+                    self.assertEqual(remote.header(3, 15, 40, BLOCK_SIZE), first[15:40])
+                    self.assertEqual(requests, [("bytes=0-4095", "1")])
+                    with self.assertRaises(OSError):
+                        remote.block(3, 0, BLOCK_SIZE)
+                    self.assertEqual(requests[1:], [(f"bytes=0-{BLOCK_SIZE - 1}", "1")] * 2)
+                finally:
+                    if getattr(remote.local, "http", None):
+                        remote.local.http.close()
+                    if getattr(remote.local, "events", None):
+                        remote.local.events.close()
+                    server.shutdown()
+                    serving.join()
+
+    def test_complete_cached_block_skips_network_and_pages_stay_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            remote = Remote("/unused")
+            remote.headers = RpfHeaders(max_pages=2)
+            remote.headers.tables.add(8)
+            remote.cache = BlockCache(Path(tmp), 2 * BLOCK_SIZE, "a" * 40)
+            self.addCleanup(remote.cache.owner.close)
+            remote.get = Mock(side_effect=AssertionError("unexpected network read"))
+            data = bytes(range(256)) * (BLOCK_SIZE // 256)
+            remote.cache.put(remote.cache.key(8, 0), data)
+            self.assertEqual(remote.header(8, 100, 4097, BLOCK_SIZE), data[100:4097])
+            self.assertLessEqual(len(remote.headers.pages), 2)
+            self.assertIsNone(remote.header(8, BLOCK_SIZE // 2, BLOCK_SIZE, BLOCK_SIZE))
+            remote.get.assert_not_called()
+
+    def test_incorrect_range_and_short_responses_never_enter_the_page_cache(self):
+        remote = Remote("/unused")
+        remote.headers.tables.add(8)
+        connection = Mock()
+        wrong = Mock(status=206, getheader=Mock(return_value=f"bytes 1-4096/{BLOCK_SIZE}"))
+        short = Mock(status=206, getheader=Mock(return_value=f"bytes 0-4095/{BLOCK_SIZE}"),
+                     read=Mock(return_value=b"short"))
+        connection.getresponse.side_effect = [wrong, wrong, short]
+        with patch("mount.UnixHTTP", return_value=connection):
+            with self.assertRaisesRegex(OSError, "different byte range"):
+                remote.header(8, 0, 4096, BLOCK_SIZE)
+            with self.assertRaisesRegex(OSError, "Short read"):
+                remote.header(8, 0, 4096, BLOCK_SIZE)
+        self.assertIsNone(remote.headers.read(8, 0, 4096))
 
 
 class RpfHeaderTest(unittest.TestCase):
