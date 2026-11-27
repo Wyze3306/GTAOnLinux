@@ -23,7 +23,11 @@ const RUNTIME_FILES: &[&str] = &[
 
 pub enum Mode {
     Bind,
-    Play { headless: bool, auto_start: bool },
+    Play {
+        headless: bool,
+        auto_start: bool,
+        series_s: bool,
+    },
 }
 
 fn verify_title(dir: &Path) -> Result<(), String> {
@@ -248,6 +252,11 @@ pub fn run(mode: Mode) -> Result<(), String> {
     ) {
         set(&mut cmd, "VICTORY_AUTO_A", "150");
     }
+    let series_s = matches!(mode, Mode::Play { series_s: true, .. });
+    if series_s {
+        // The internal upscaler runs without a desktop FidelityFX SDK installation.
+        set(&mut cmd, "VICTORY_UPSCALER", "6");
+    }
     let wine = if Path::new("/usr/lib/wine/wine64").is_file() {
         "/usr/lib/wine/wine64"
     } else {
@@ -264,6 +273,9 @@ pub fn run(mode: Mode) -> Result<(), String> {
     ]);
     if matches!(mode, Mode::Play { .. }) {
         cmd.arg("--execute");
+    }
+    if series_s {
+        cmd.args(["--console", "series-s"]);
     }
     let logfile = run.join("runtime.log");
     let log = File::create(&logfile).map_err(|e| e.to_string())?;

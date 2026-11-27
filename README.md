@@ -48,7 +48,7 @@ gtaonlinux play
 
 `bind` checks the title's SHA-256 against the published build, maps it and resolves its imports. `play` enters its startup routine. The desktop shows a nested Weston window. The game sees its own display, a playback-only stereo device, read-only game files and private storage for its prefix, saves and caches. Its network namespace is offline. Press Enter for the controller's A button on the first-run screens. [Build fingerprint](https://github.com/LooperSalty/AnyXboxX/blob/a4453083ad6563ca50efcefead1eaa7a2aaaa12b/docs/research/first-boot-1021.md#1-triage-of-the-executable)
 
-`play --auto-start` enables the runtime's startup button presses. `play --headless` selects Weston's offscreen backend. Each launch prints the path to a new session directory containing `runtime.log` and, during play, `weston.log`.
+`play --auto-start` enables the runtime's startup button presses. `play --headless` selects Weston's offscreen backend. `play --series-s` selects the smaller console memory profile and the title's internal upscaler. The default is Series X. Each launch prints the path to a new session directory containing `runtime.log` and, during play, `weston.log`.
 
 ## Check gameplay and frame rate
 

@@ -8,7 +8,7 @@ use std::{env, path::Path, process::ExitCode};
 
 const HELP: &str = "\
 gtaonlinux bind
-gtaonlinux play [--headless] [--auto-start]
+gtaonlinux play [--series-s] [--headless] [--auto-start]
 gtaonlinux snapshot <running-session-directory>
 gtaonlinux measure <frametime.csv> <first-present> <last-present>
 
@@ -39,16 +39,19 @@ fn cli() -> Result<(), String> {
         Some("play") => {
             let mut headless = false;
             let mut auto_start = false;
+            let mut series_s = false;
             for arg in &args[1..] {
                 match arg.to_str() {
                     Some("--headless") if !headless => headless = true,
                     Some("--auto-start") if !auto_start => auto_start = true,
+                    Some("--series-s") if !series_s => series_s = true,
                     _ => return Err(format!("Unexpected play option {arg:?}.\n{HELP}")),
                 }
             }
             launch::run(launch::Mode::Play {
                 headless,
                 auto_start,
+                series_s,
             })?;
         }
         _ => return Err(HELP.into()),
