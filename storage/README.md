@@ -2,7 +2,7 @@
 
 ## Install on the dedicated Debian server
 
-Run from the project checkout. Use the metainfo for the desired package. Its game files must be under `Game/` inside the torrent root.
+Run from the project checkout. Use metainfo with v1 piece hashes and game files under `Game/` inside the torrent root.
 
 ```sh
 sudo apt-get install passt bubblewrap python3-libtorrent ca-certificates
@@ -26,6 +26,8 @@ Run from the project checkout in a user session. Set the SSH destination, the ab
 
 ```sh
 sudo apt-get install python3-llfuse fuse3 openssh-client curl util-linux
+cargo install --locked --path storage/warm-rs --root "$HOME/.local"
+export STORAGE_WARM_BIN="$HOME/.local/bin/gta-storage-warm"
 SERVER=player@storage.example
 REMOTE_STORE=/home/player/game-storage
 MOUNT="$HOME/.local/share/gtaonlinux/remote"
@@ -37,12 +39,20 @@ findmnt --mountpoint "$MOUNT"
 ls -l "$MOUNT"
 ```
 
-Re-run the same start command after a reboot or disconnection. It starts missing units, reuses verified transfer data and cached blocks, and warms archive headers and previous reads. A private installation of `llfuse` can be selected with `STORAGE_PYTHONPATH`. Unset `STORAGE_CACHE` to use the small in-memory cache alone.
+Re-run the same start command after a reboot or disconnection. It starts missing units, reuses verified transfer data and cached blocks, and replays previous reads. A second worker uses the live trace to request adjacent pieces. The script finds `gta-storage-warm` on `PATH` when `STORAGE_WARM_BIN` is unset. A private installation of `llfuse` can be selected with `STORAGE_PYTHONPATH`. Unset `STORAGE_CACHE` to use the small in-memory cache alone.
 
 ```sh
 ./storage/start.sh "$SERVER" "$REMOTE_STORE" "$MOUNT"
 journalctl --user -u gtaonlinux-piece-mount -u gtaonlinux-piece-warm -n 30
 ssh "$SERVER" "cat '$REMOTE_STORE/status/progress.json'"
+```
+
+To switch running Python workers to the Rust binary, restart the two workers after installing it. The mounted files stay available during the switch.
+
+```sh
+systemctl --user stop gtaonlinux-piece-warm.service gtaonlinux-piece-lookahead.service || true
+./storage/start.sh "$SERVER" "$REMOTE_STORE" "$MOUNT"
+systemctl --user show -p ExecStart gtaonlinux-piece-lookahead
 ```
 
 ## Stop
@@ -51,9 +61,36 @@ Close the game before stopping the mount. The receiver writes a resume checkpoin
 
 ```sh
 systemctl --user stop gtaonlinux-piece-warm.service || true
+systemctl --user stop gtaonlinux-index-warm.service 2>/dev/null || true
 systemctl --user stop gtaonlinux-piece-lookahead.service
 systemctl --user stop gtaonlinux-piece-mount.service gtaonlinux-piece-tunnel.service
+ssh "$SERVER" 'systemctl --user stop gtaonlinux-audio-index.service 2>/dev/null || true'
 ssh "$SERVER" 'systemctl --user stop gtaonlinux-fetch.service'
 ```
 
 Once every selected file is verified, the receiver pauses the torrent and saves its checkpoint. BitTorrent peer payload uploads stay disabled. The private SSH socket continues to serve verified reads from disk until the receiver stops.
+
+## Optional aligned archive headers
+
+Build the scanner on each Linux machine or copy the binary between compatible machines. On the server, use the same `STORE` as above.
+
+```sh
+cargo build --release --bin rpf-headers
+install -m 700 target/release/rpf-headers storage/index-box.sh "$STORE/kit/"
+install -m 600 storage/index_ranges.py "$STORE/kit/"
+```
+
+On the PC, start the mount, then the index. The scanner inspects available, verified 4 MiB windows at up to 32 MiB/s. It records only numeric offsets. Two readers warm up to 2,048 one-MiB blocks inside the configured cache.
+
+```sh
+cargo build --release --bin rpf-headers
+./storage/start-index.sh "$SERVER" "$REMOTE_STORE" "$MOUNT" audio.rpf "$PWD/target/release/rpf-headers"
+journalctl --user -u gtaonlinux-index-warm -n 10
+```
+
+To check rejection of sparse or corrupted pieces and reading a completed transfer after a restart, run the test on a machine with Debian's `python3-libtorrent`. It builds its own private torrent locally.
+
+```sh
+/usr/bin/python3 storage/test_projection.py -v
+cargo test --bin rpf-headers
+```

@@ -12,6 +12,15 @@ case "$host" in ''|-*) echo "Invalid SSH host" >&2; exit 2;; esac
 case "$remote" in /*) ;; *) echo "Remote directory must be absolute" >&2; exit 2;; esac
 case "$remote" in *:*) echo "SSH socket paths cannot contain a colon" >&2; exit 2;; esac
 scripts=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [[ -n ${STORAGE_WARM_BIN:-} ]]; then
+    warm_bin=$(command -v -- "$STORAGE_WARM_BIN") || {
+        echo "Cannot execute STORAGE_WARM_BIN: $STORAGE_WARM_BIN" >&2
+        exit 1
+    }
+else
+    warm_bin=$(command -v gta-storage-warm || true)
+fi
+if [[ -n "$warm_bin" ]]; then warm_bin=$(realpath -- "$warm_bin"); fi
 runtime="${XDG_RUNTIME_DIR:?A user login session is required}/gtaonlinux"
 socket="$runtime/pieces.sock"
 umask 077
@@ -76,10 +85,17 @@ for ((i=0; i<40; ++i)); do
     sleep .25
 done
 [[ "$(findmnt -n -o SOURCE --mountpoint "$mountpoint" || true)" == verified-pieces ]]
-lookahead=("$scripts/lookahead.py" "$socket" "$trace")
+if [[ -n "$warm_bin" ]]; then
+    replay=("$warm_bin" "$mountpoint" --trace "$trace")
+    lookahead=("$warm_bin" --follow "$socket" "$trace")
+else
+    # Preserve older checkouts' behavior while their Rust binary is installed.
+    replay=(/usr/bin/python3 "$scripts/warm.py" "$mountpoint" --trace "$trace")
+    lookahead=(/usr/bin/python3 "$scripts/lookahead.py" "$socket" "$trace")
+fi
 if [[ -n "${STORAGE_PIECE_BYTES:-}" ]]; then lookahead+=(--piece-bytes "$STORAGE_PIECE_BYTES"); fi
+# Replay and live prediction run independently of the foreground launch.
+launch_unit gtaonlinux-piece-warm "${replay[@]}"
 launch_unit gtaonlinux-piece-lookahead -p Restart=on-failure -p RestartSec=3 \
-  --setenv="PYTHONPATH=${STORAGE_PYTHONPATH:-}" /usr/bin/python3 "${lookahead[@]}"
-# A healthy existing mount also benefits from replaying newly observed cold reads.
-launch_unit gtaonlinux-piece-warm /usr/bin/python3 "$scripts/warm.py" "$mountpoint" --trace "$trace"
+  --setenv="PYTHONPATH=${STORAGE_PYTHONPATH:-}" "${lookahead[@]}"
 printf '%s\n' "$mountpoint"

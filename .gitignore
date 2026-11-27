@@ -1,4 +1,5 @@
 /target/
+/storage/warm-rs/target/
 *.torrent
 *.exe
 *.dll
