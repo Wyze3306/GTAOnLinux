@@ -45,34 +45,47 @@ class PendingPiece:
 
 
 class PieceWindow:
-    """Raise at most two regular requests without adding streaming deadlines."""
+    """Advance a bounded band of regular priorities in front of the player."""
 
-    def __init__(self, handle, last_piece, width):
+    def __init__(self, handle, last_piece, width, slots=6, base_priorities=None):
         self.handle = handle
         self.last_piece = last_piece
         self.width = width
+        self.slots = slots
+        self.base_priorities = base_priorities
         self.anchor = None
         self.candidates = deque()
-        self.active = set()
+        self.active = {}  # Replaced priorities within the current band.
 
-    def move(self, piece):
-        if piece == self.anchor:
+    def move(self, piece, pinned=()):
+        if self.anchor is not None and piece <= self.anchor:
             return
         self.anchor = piece
-        self.candidates = deque(range(piece + 1, min(piece + self.width, self.last_piece) + 1))
+        end = min(piece + self.width, self.last_piece)
+        for index in tuple(self.active):
+            if piece < index <= end:
+                continue
+            previous = self.active.pop(index)
+            if index not in pinned and not self.handle.have_piece(index):
+                self.handle.piece_priority(index, previous)
+        self.candidates = deque(range(piece + 1, end + 1))
         self.fill()
 
     def fill(self):
-        self.active = {piece for piece in self.active if not self.handle.have_piece(piece)}
-        while self.candidates and len(self.active) < 2:
+        self.active = {p: priority for p, priority in self.active.items() if not self.handle.have_piece(p)}
+        while self.candidates and len(self.active) < self.slots:
             piece = self.candidates.popleft()
             if piece not in self.active and not self.handle.have_piece(piece):
+                self.active[piece] = (self.base_priorities[piece] if self.base_priorities is not None
+                                      else self.handle.piece_priority(piece))
                 self.handle.piece_priority(piece, 7)
-                self.active.add(piece)
+
+    def report(self):
+        return dict(cursor=self.anchor, width=self.width, slots=self.slots, promoted=sorted(self.active))
 
 
 class PieceServer:
-    def __init__(self, handle, info, directory, relative_root, audio_ahead=0):
+    def __init__(self, handle, info, directory, relative_root, audio_ahead=0, base_priorities=None):
         if not info.info_hashes().has_v1():
             raise ValueError("This reader needs v1 piece hashes")
         self.handle = handle
@@ -81,6 +94,7 @@ class PieceServer:
         self.cache = OrderedDict()
         self.pending = {}
         self.verified = 0
+        self.base_priorities = base_priorities
         self.closed = False
         self.files = {}
         self.audio_index = None
@@ -101,7 +115,7 @@ class PieceServer:
             if audio_ahead and size and relative.as_posix() == "audio.rpf":
                 last = (storage.file_offset(index) + size - 1) // info.piece_length()
                 self.audio_index = index
-                self.audio_window = PieceWindow(handle, last, audio_ahead)
+                self.audio_window = PieceWindow(handle, last, audio_ahead, base_priorities=base_priorities)
         self.manifest = json.dumps(entries).encode()
         content_id = str(info.info_hashes().v1)
         self.identity = json.dumps({"id": content_id, "piece_length": info.piece_length(), "files": entries}).encode()
@@ -188,6 +202,10 @@ class PieceServer:
                                      advertised_copies=copies[index] if index < len(copies) else None)
         return result
 
+    def window_status(self):
+        with self.lock:
+            return self.audio_window.report() if self.audio_window else None
+
     def piece(self, index, background=False, audio=False, *, deadline=None, heartbeat=False):
         if deadline is None:
             deadline = time.monotonic() + READ_TIMEOUT
@@ -196,11 +214,17 @@ class PieceServer:
                 raise OSError("Transfer stopped")
             if index in self.cache:
                 self.cache.move_to_end(index)
+                if audio and not background:
+                    self.audio_window.move(index, self.pending.keys() | self.active_heads)
                 return self.cache[index]
             request = self.pending.get(index)
             available = self.handle.have_piece(index)
             if request is None:
-                request = self.pending[index] = PendingPiece(self.handle.piece_priority(index))
+                priority = (self.base_priorities[index] if self.base_priorities is not None
+                            else self.handle.piece_priority(index))
+                if self.base_priorities is None and self.audio_window and index in self.audio_window.active:
+                    priority = self.audio_window.active[index]
+                request = self.pending[index] = PendingPiece(priority)
                 if available:
                     self.handle.read_piece(index)
                 elif background:
@@ -214,8 +238,8 @@ class PieceServer:
                     # alert flag also avoids a spurious disk error on cancellation.
                     self.handle.set_piece_deadline(index, 0)
                     request.critical = True
-                    if audio:
-                        self.audio_window.move(index)
+                if audio:
+                    self.audio_window.move(index, self.pending.keys() | self.active_heads)
         try:
             while True:
                 remaining = deadline - time.monotonic()

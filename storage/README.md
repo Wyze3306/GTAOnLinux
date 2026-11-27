@@ -47,7 +47,7 @@ journalctl --user -u gtaonlinux-piece-mount -u gtaonlinux-piece-warm -n 30
 ssh "$SERVER" "cat '$REMOTE_STORE/status/progress.json'"
 ```
 
-The receiver sets libtorrent's peer block timeout to 12 seconds. A cold foreground audio read also raises the ordinary priority of at most two pieces from the next eight. Only foreground reads set download deadlines. `progress.json` records the active settings and counts of foreground readers, speculative readers, and requested and received blocks per pending piece. To compare with a 60-second peer timeout and disable the window, stop the receiver and run this command on the server.
+The receiver sets libtorrent's peer block timeout to 12 seconds. It prioritizes up to six missing pieces within the next 512 MiB of `audio.rpf`, following the furthest foreground read. The band uses ordinary priorities. Only foreground reads set download deadlines. `progress.json` records the band cursor, its active pieces, and counts of foreground readers, speculative readers, and requested and received blocks per pending piece. To compare with a 60-second peer timeout and disable the window, stop the receiver and run this command on the server.
 
 ```sh
 systemctl --user stop gtaonlinux-fetch.service

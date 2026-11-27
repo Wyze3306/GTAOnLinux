@@ -117,24 +117,26 @@ class ProjectionTest(unittest.TestCase):
                 finally:
                     reader.close()
 
-    def test_audio_window_keeps_two_regular_requests_and_respects_file_end(self):
+    def test_audio_band_moves_forward_with_six_slots_and_preserves_active_reads(self):
         complete = {12}
         calls = []
         handle = SimpleNamespace(have_piece=complete.__contains__,
                                  piece_priority=lambda piece, priority: calls.append((piece, priority)))
-        window = piece_server.PieceWindow(handle, last_piece=20, width=8)
+        window = piece_server.PieceWindow(handle, last_piece=24, width=10, base_priorities=[6] * 25)
         window.move(10)
-        window.move(10)
-        self.assertEqual(calls, [(11, 7), (13, 7)])
-        window.move(18)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(set(window.active), {11, 13, 14, 15, 16, 17})
+        count = len(calls)
+        window.move(9)
+        self.assertEqual(len(calls), count)
         complete.add(11)
         window.fill()
-        self.assertEqual(window.active, {13, 19})
-        complete.update({13, 19})
-        window.fill()
-        self.assertEqual(calls, [(11, 7), (13, 7), (19, 7), (20, 7)])
-        complete.add(20)
+        self.assertEqual(set(window.active), {13, 14, 15, 16, 17, 18})
+        window.move(20, pinned={13})
+        self.assertEqual(set(window.active), {21, 22, 23, 24})
+        self.assertEqual({n for n, p in calls if p == 6}, {14, 15, 16, 17, 18})
+        self.assertNotIn((13, 6), calls)
+        self.assertEqual(window.report()['cursor'], 20)
+        complete.update(window.active)
         window.fill()
         self.assertFalse(window.active)
 
@@ -172,6 +174,7 @@ class ProjectionTest(unittest.TestCase):
         reader.lock = threading.Lock()
         reader.pending, reader.cache, reader.closed = {}, OrderedDict(), False
         reader.active_heads, reader.audio_window, reader.verified = set(), None, 0
+        reader.base_priorities = None
         reader.info = SimpleNamespace(piece_size=lambda _: len(good), hash_for_piece=lambda _: sha1(good).digest())
         calls = []
         available = False
@@ -310,7 +313,9 @@ class ProjectionTest(unittest.TestCase):
                         self.assertEqual(report["uploaded"], 0)
                         self.assertEqual(report["peers"], 0)
                         self.assertEqual(report["request_timeout_seconds"], 60 if attempt else 12)
-                        self.assertEqual(report["audio_ahead_pieces"], 0 if attempt else 8)
+                        self.assertEqual(report["audio_ahead_pieces"], 0 if attempt else (512 << 20) // 16384)
+                        if not attempt:
+                            self.assertEqual(report["audio_window"]["slots"], 6)
                         if attempt:
                             info = lt.torrent_info(str(metadata))
                             fs = info.files()

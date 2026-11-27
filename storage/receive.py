@@ -17,14 +17,17 @@ parser.add_argument("--status", type=Path, default=Path("/status"))
 parser.add_argument("--metainfo", type=Path, default=Path("/kit/package.torrent"))
 parser.add_argument("--request-timeout", type=int, default=12, metavar="SECONDS",
                     help="peer timeout for re-requesting an outstanding block")
-parser.add_argument("--audio-ahead-pieces", type=int, default=8, metavar="COUNT",
-                    help="forward window after a cold audio read, from 0 to 16 pieces")
+parser.add_argument("--audio-ahead-pieces", type=int, metavar="COUNT",
+                    help="override the 512 MiB forward audio window, or disable it with zero")
 options = parser.parse_args()
-if options.request_timeout < 1 or not 0 <= options.audio_ahead_pieces <= 16:
-    parser.error("Expected a positive block timeout and an audio window between 0 and 16 pieces")
+if options.request_timeout < 1 or (options.audio_ahead_pieces is not None and options.audio_ahead_pieces < 0):
+    parser.error("Expected a positive block timeout and a nonnegative audio window")
 work = options.work.resolve()
 report = options.status.resolve()
 metainfo = lt.torrent_info(str(options.metainfo))
+audio_ahead = options.audio_ahead_pieces
+if audio_ahead is None:
+    audio_ahead = ((512 << 20) + metainfo.piece_length() - 1) // metainfo.piece_length()
 fs = metainfo.files()
 params = lt.add_torrent_params()
 resume = report / 'resume.bin'
@@ -93,7 +96,7 @@ for cidr in ('0.0.0.0/8', '10.0.0.0/8','100.64.0.0/10','127.0.0.0/8',
 session.set_ip_filter(filter_)
 handle = session.add_torrent(params)
 handle.set_max_uploads(0)
-reader = PieceServer(handle, metainfo, report, PurePosixPath(metainfo.name(), 'Game'), options.audio_ahead_pieces)
+reader = PieceServer(handle, metainfo, report, PurePosixPath(metainfo.name(), 'Game'), audio_ahead, piece_priorities)
 stopping = False
 def stop(signum, frame):
     global stopping
@@ -134,7 +137,7 @@ while not stopping:
                  received=status.total_payload_download, uploaded=status.total_payload_upload,
                  bytes_per_sec=status.download_payload_rate, peers=status.num_peers, seeds=status.num_seeds,
                  trackers=len(params.trackers), complete=complete, finished=finished, timestamp=int(time.time()),
-                 request_timeout_seconds=request_timeout, audio_ahead_pieces=options.audio_ahead_pieces,
+                 request_timeout_seconds=request_timeout, audio_ahead_pieces=audio_ahead, audio_window=reader.window_status(),
                  failed_bytes=status.total_failed_bytes, redundant_bytes=status.total_redundant_bytes,
                  waiting_pieces=reader.update_progress(status.total_wanted_done))
     stats["files"] = {name: {"verified": progress[i], "size": fs.file_size(i), "priority": priorities[i]}
