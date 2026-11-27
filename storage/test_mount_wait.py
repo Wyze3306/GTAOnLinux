@@ -167,6 +167,88 @@ class BvhPageTest(unittest.TestCase):
         remote.get.assert_called_once()
 
 
+class PersistentPageTest(unittest.TestCase):
+    def mount(self, directory, identity="a" * 40, budget=2 * BLOCK_SIZE):
+        remote = Remote("/unused")
+        remote.headers.archives.add(5)
+        remote.headers.scatter.add(5)
+        remote.headers.tables.add(8)
+        remote.cache = BlockCache(directory, budget, identity)
+        return remote
+
+    def test_restart_keeps_pages_and_blocks_separate_with_one_budget(self):
+        page = RpfHeaders.PAGE
+        first = b"t" * page
+        block = first + bytes(BLOCK_SIZE - page)
+        budget = BLOCK_SIZE + page + 64
+        with tempfile.TemporaryDirectory() as tmp:
+            remote = self.mount(tmp, budget=budget)
+            remote.get = Mock(return_value=first)
+            self.assertEqual(remote.header(5, 0, page, BLOCK_SIZE), first)
+            cache = remote.cache
+            cache.put(cache.key(5, 0), block)
+            self.assertEqual(cache.bytes, budget)
+            cache.owner.close()
+
+            remote = self.mount(tmp, budget=budget)
+            cache = remote.cache
+            self.addCleanup(cache.owner.close)
+            remote.get = Mock(side_effect=AssertionError("unexpected network read"))
+            self.assertEqual(cache.get(cache.key(5, 0), BLOCK_SIZE), block)
+            self.assertEqual(remote.header(5, 19, 39, BLOCK_SIZE), first[19:39])
+            self.assertEqual(list(cache.entries), [cache.key(5, 0), cache.page_key(5, 0)])
+            cache.put(cache.page_key(8, 0), b"x" * page)
+            self.assertIsNone(cache.get(cache.key(5, 0), BLOCK_SIZE))
+            self.assertEqual(cache.bytes, 2 * (32 + page))
+            remote.get.assert_not_called()
+
+    def test_other_torrents_miss_and_corrupt_pages_require_a_verified_replacement(self):
+        page = RpfHeaders.PAGE
+        expected = b"v" * page
+        with tempfile.TemporaryDirectory() as tmp:
+            remote = self.mount(tmp)
+            cache = remote.cache
+            first_key = cache.page_key(8, 0)
+            cache.put(first_key, expected)
+            cache.owner.close()
+            other = self.mount(tmp, identity="b" * 40)
+            self.assertIsNone(other.cache.get(other.cache.page_key(8, 0), page))
+            other.cache.owner.close()
+
+            record = Path(tmp) / first_key
+            with record.open("r+b") as stream:
+                stream.seek(42)
+                stream.write(b"!")
+            remote = self.mount(tmp)
+            cache = remote.cache
+            remote.get = Mock(side_effect=[OSError("source unavailable"), expected])
+            with self.assertLogs(level="WARNING"), self.assertRaisesRegex(OSError, "source unavailable"):
+                remote.header(8, 0, page, BLOCK_SIZE)
+            self.assertFalse(record.exists())
+            self.assertEqual(remote.header(8, 0, page, BLOCK_SIZE), expected)
+            self.assertEqual(remote.get.call_count, 2)
+            cache.owner.close()
+
+            remote = self.mount(tmp)
+            self.addCleanup(remote.cache.owner.close)
+            remote.get = Mock(side_effect=AssertionError("unexpected network read"))
+            self.assertEqual(remote.header(8, 7, 29, BLOCK_SIZE), expected[7:29])
+
+    def test_only_complete_pages_and_a_file_tail_are_persisted(self):
+        page = RpfHeaders.PAGE
+        size = page + 18
+        with tempfile.TemporaryDirectory() as tmp:
+            remote = self.mount(tmp)
+            cache = remote.cache
+            self.addCleanup(cache.owner.close)
+            remote.get = Mock(side_effect=[b"h" * (page - 1), b"e" * 18])
+            self.assertEqual(remote.header(8, 1, page, size), b"h" * (page - 1))
+            self.assertEqual(list(cache.entries), [])
+            self.assertEqual(remote.header(8, page, size, size), b"e" * 18)
+            self.assertEqual(list(cache.entries), [cache.page_key(8, page)])
+            self.assertEqual(cache.get(cache.page_key(8, page), 18), b"e" * 18)
+
+
 class StorageWaitTest(unittest.TestCase):
     def test_speculation_is_bounded_and_a_foreground_read_can_pass(self):
         remote = Remote("/unused")

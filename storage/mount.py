@@ -87,7 +87,7 @@ class RpfHeaders:
                 and 0 < end - start <= 4 * self.PAGE
                 and start // BLOCK_SIZE == (end - 1) // BLOCK_SIZE)
 
-    def remember_pages(self, index, start, data, size):
+    def remember_pages(self, index, start, data, size, disk=None):
         # Cache only whole pages (including the actual last page of a file).
         # An unaligned request still returns its exact verified bytes.
         first = (start + self.PAGE - 1) // self.PAGE * self.PAGE
@@ -96,24 +96,33 @@ class RpfHeaders:
         for pos in range(first, end, self.PAGE):
             length = min(self.PAGE, size - pos)
             if pos + length <= end:
-                chunks[index, pos] = data[pos - start:pos - start + length]
+                page = data[pos - start:pos - start + length]
+                chunks[index, pos] = page
+                if disk is not None:
+                    disk.put(disk.page_key(index, pos), page)
         self.store(chunks)
 
-    def read(self, index, start, end):
+    def read(self, index, start, end, disk=None, size=0):
         if not 0 < end - start <= self.SPAN:
             return None
         if index not in self.archives and not self.table_header(index, start, end):
             return None
+        persistent = disk is not None and (index in self.scatter or self.table_header(index, start, end))
         chunks = []
-        with self.lock:
-            for pos in range(start // self.PAGE * self.PAGE, end, self.PAGE):
-                key = (index, pos)
+        for pos in range(start // self.PAGE * self.PAGE, end, self.PAGE):
+            key = (index, pos)
+            with self.lock:
                 page = self.pages.get(key)
-                take = min(end - pos, self.PAGE)
-                if page is None or len(page) < take:
-                    return None
-                self.pages.move_to_end(key)
-                chunks.append(page[max(0, start - pos):take])
+                if page is not None:
+                    self.pages.move_to_end(key)
+            if page is None and persistent:
+                page = disk.get(disk.page_key(index, pos), min(self.PAGE, size - pos))
+                if page is not None:
+                    self.store({key: page})
+            take = min(end - pos, self.PAGE)
+            if page is None or len(page) < take:
+                return None
+            chunks.append(page[max(0, start - pos):take])
         return b"".join(chunks)
 
 
@@ -240,7 +249,7 @@ class Remote:
         return data
 
     def header(self, index, start, end, size):
-        pages = self.headers.read(index, start, end)
+        pages = self.headers.read(index, start, end, self.cache, size)
         if pages is not None or not self.headers.narrow(index, start, end):
             return pages
         block_start = start // BLOCK_SIZE * BLOCK_SIZE
@@ -249,7 +258,7 @@ class Remote:
             return block[start - block_start:end - block_start]
         with self.cold_read() as progress:
             data = self.verified_range(index, start, end, size, progress)
-            self.headers.remember_pages(index, start, data, size)
+            self.headers.remember_pages(index, start, data, size, self.cache)
             return data
 
     @lru_cache(maxsize=16)

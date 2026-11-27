@@ -101,6 +101,8 @@ Small reads in the first 32 KiB of a TTDB table use the verified bytes that the 
 
 The title also probes aligned records throughout `pack/core_bvh4/core_bvh4.rpf`. For this archive, a page-aligned read of up to 16 KiB inside one cache block uses its exact verified range. Repeated probes reuse the same page cache, and an existing verified block supplies any pages it contains.
 
+With `STORAGE_CACHE` enabled, small reads of BVH records and TTDB headers also save complete 4 KiB pages on disk. The final page of a file uses its actual length. Pages and 1 MiB blocks have separate names under the same torrent identity, share the `STORAGE_CACHE_BYTES` limit and use the same writer lock. After remounting, the first disk read checks the record's length and SHA-256. A corrupt page is discarded and its range is fetched from verified storage.
+
 ```sh
 cargo build --release --bin rpf-headers
 ./storage/start-index.sh "$SERVER" "$REMOTE_STORE" "$MOUNT" audio.rpf "$PWD/target/release/rpf-headers"

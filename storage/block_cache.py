@@ -1,4 +1,4 @@
-"""Bounded single-writer disk cache of verified file blocks."""
+"""Bounded single-writer disk cache of verified file blocks and pages."""
 
 from collections import OrderedDict
 import fcntl
@@ -25,29 +25,32 @@ class BlockCache:
         self.lock = threading.Lock()
         self.entries = OrderedDict()
         self.bytes = 0
-        blocks = []
-        block_name = re.compile(r"[0-9a-f]{40}-[0-9]+-[0-9]+\.blk")
+        records = []
+        record_name = re.compile(r"[0-9a-f]{40}-[0-9]+-[0-9]+\.(?:blk|page)")
         with os.scandir(self.root) as directory:
             for entry in directory:
                 if entry.name.startswith("writing-") and entry.name.endswith(".tmp"):
                     Path(entry.path).unlink(missing_ok=True)
-                elif block_name.fullmatch(entry.name):
+                elif record_name.fullmatch(entry.name):
                     try:
                         info = entry.stat(follow_symlinks=False)
                     except FileNotFoundError:
                         continue
                     if stat.S_ISREG(info.st_mode):
-                        blocks.append((info.st_mtime_ns, entry.name, info.st_size))
+                        records.append((info.st_mtime_ns, entry.name, info.st_size))
         # A seek per metadata lookup is expensive on USB disks. Reuse each
         # entry's single stat result for both eviction order and byte accounting.
-        blocks.sort(key=lambda entry: entry[0])
-        for _, name, size in blocks:
+        records.sort(key=lambda entry: entry[0])
+        for _, name, size in records:
             self.entries[name] = size
             self.bytes += size
         self.trim(0)
 
     def key(self, index, offset):
         return f"{self.content_id}-{index}-{offset}.blk"
+
+    def page_key(self, index, offset):
+        return f"{self.content_id}-{index}-{offset}.page"
 
     def discard(self, name):
         (self.root / name).unlink(missing_ok=True)
@@ -62,7 +65,8 @@ class BlockCache:
             if key not in self.entries:
                 return None
             try:
-                blob = (self.root / key).read_bytes()
+                with (self.root / key).open("rb") as record:
+                    blob = record.read(length + 33)
             except OSError:
                 return None
             data = blob[32:]
