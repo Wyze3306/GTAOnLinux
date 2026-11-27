@@ -11,6 +11,9 @@ pub struct Paths {
     pub cache: PathBuf,
     pub storage_start: Option<PathBuf>,
     pub vulkan_icd: Option<PathBuf>,
+    pub wine_root: Option<PathBuf>,
+    pub native_shader_profile: Option<PathBuf>,
+    pub local_game_cache: Option<PathBuf>,
 }
 
 fn xdg(variable: &str, fallback: &str) -> Result<PathBuf, String> {
@@ -47,7 +50,15 @@ impl Paths {
             let path = PathBuf::from(path.trim());
             if !matches!(
                 key,
-                "game" | "runtime" | "state" | "cache" | "storage_start" | "vulkan_icd"
+                "game"
+                    | "runtime"
+                    | "state"
+                    | "cache"
+                    | "storage_start"
+                    | "vulkan_icd"
+                    | "wine_root"
+                    | "native_shader_profile"
+                    | "local_game_cache"
             ) || !path.is_absolute()
                 || values.insert(key, path).is_some()
             {
@@ -74,6 +85,9 @@ impl Paths {
             cache,
             storage_start: values.remove("storage_start"),
             vulkan_icd: values.remove("vulkan_icd"),
+            wine_root: values.remove("wine_root"),
+            native_shader_profile: values.remove("native_shader_profile"),
+            local_game_cache: values.remove("local_game_cache"),
         })
     }
 }

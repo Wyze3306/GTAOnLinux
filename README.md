@@ -2,7 +2,7 @@
 
 Run the Xbox Series 1.0.2.1 build of Grand Theft Auto VI on a Linux PC using the Rust VIctory runtime from AnyXboxX. Wine runs the game's x86-64 code on the CPU. DXVK and vkd3d-proton connect the runtime to Vulkan.
 
-The launcher requests **1280 × 720 at 60 Hz** and records presentation timings. The runtime is experimental. The local run record tracks the last observed startup stage, rendered frames and hardware. [Local run record](docs/validation.md) · [Upstream Linux results](https://github.com/LooperSalty/AnyXboxX/blob/a4453083ad6563ca50efcefead1eaa7a2aaaa12b/docs/running-gta6.md#on-linux-proton-amd)
+The launcher requests **1280 × 720 at 60 Hz** and records presentation timings. The local run record tracks startup, visible output and hardware. The pinned Vice-Tay runtime reached a median of about 24 FPS in a 1080p world session on the upstream maintainer's Windows PC with an RTX 4070 SUPER. [Local run record](docs/validation.md) · [Upstream hardware and measurements](https://github.com/LooperSalty/AnyXboxX/blob/a4453083ad6563ca50efcefead1eaa7a2aaaa12b/README.md)
 
 ## Install
 
@@ -37,9 +37,11 @@ cache=/path/to/large-volume/gtaonlinux-shader-cache
 
 The optional `state` path defaults to `$XDG_DATA_HOME/gtaonlinux/state` or `~/.local/share/gtaonlinux/state`. Keep the Wine prefix on a Linux filesystem. The cache and game can use separate volumes. `GTAONLINUX_CONFIG` selects another configuration.
 
-On a PC with one physical GPU, `vulkan_icd` can select its system-installed Vulkan driver manifest. The runtime then opens hardware adapter 0 from that driver. The tested NVIDIA system uses `vulkan_icd=/usr/share/vulkan/icd.d/nvidia_icd.json`.
+On a PC with one physical GPU, `vulkan_icd` can select its system-installed Vulkan driver manifest. The runtime then opens hardware adapter 0 from that driver. The tested NVIDIA system uses `vulkan_icd=/usr/share/vulkan/icd.d/nvidia_icd.json`. For a portable Wine install, `wine_root` selects the directory containing `bin/wine` or `bin/wine64` and `bin/wineserver`. Use a separate `state` directory when comparing Wine versions so that each has its own prefix.
 
 For a remote installation, `storage_start` can point to an executable you configure to run the storage start command. The launcher invokes it when the game executable is unavailable.
+
+`local_game_cache` can point to a private directory containing `Game/` and `SHA256SUMS`. Keep dense copies of frequently read, verified files there. Manifest paths start with `Game/`. For example, an entry for the shader archive has the form `SHA256_DIGEST  Game/shaders.rpf`. At launch each selected file must match its manifest digest and the original file's length. The executable must also match the published build. The game reads matching copies from local storage and can still read the rest through the remote mount.
 
 ## Run
 
@@ -48,9 +50,13 @@ gtaonlinux bind
 gtaonlinux play
 ```
 
+Once `shaders.rpf` is available, `gtaonlinux shaders` translates its console shaders. With the Wine runtime it uses a small offscreen display, the configured Vulkan adapter and the game's prefix. Run this mode between play sessions. Its `runtime.log` records the translation totals.
+
+To compile on the CPU while playing, build `gta-native-shaders` beside the launcher, calibrate it against a real cache entry made on the target GPU and set `native_shader_profile` to the resulting `.toml` file. In this mode the launcher starts two CPU workers in an offline sandbox. They publish complete translations to the same cache that the game reads. A calibrated profile can also be used on a separate Linux machine. [Build and calibration](native-shaders/README.md)
+
 `bind` checks the title's SHA-256 against the published build, maps it and resolves its imports. `play` enters its startup routine. The desktop shows a nested Weston window. The game sees its own display, a playback-only stereo device, read-only game files and private storage for its prefix, saves and caches. Its network namespace is offline. Press Enter for the controller's A button on the first-run screens. [Build fingerprint](https://github.com/LooperSalty/AnyXboxX/blob/a4453083ad6563ca50efcefead1eaa7a2aaaa12b/docs/research/first-boot-1021.md#1-triage-of-the-executable)
 
-`play --auto-start` enables the runtime's startup button presses. `play --headless` selects Weston's offscreen backend. `play --series-s` selects the smaller console memory profile and the title's internal upscaler. The default is Series X. Each launch prints the path to a new session directory containing `runtime.log` and, during play, `weston.log`.
+`play --auto-start` enables the runtime's startup button presses. `play --headless` selects Weston's offscreen backend. `play --series-s` selects the smaller console memory profile and the title's internal upscaler. The default is Series X. `play --nvidia-8gb` applies the optional graphics and worker settings for an 8 GiB NVIDIA card. Each launch prints the path to a new session directory containing `runtime.log` and, during play, `weston.log`. [NVIDIA profile](docs/game-profile.md)
 
 When the game runs from the project's verified mount, the launcher starts the game in a dedicated systemd user scope. If a startup read takes longer than 1.75 seconds, it pauses that scope while the storage service finishes the outstanding reads. A growing verified download or a newly received block can extend the wait. After 380 seconds without progress the supervisor releases the game. The first complete row in the presentation log ends this feature for the rest of the session. The desktop, compositor, download and other applications continue running throughout. Use `--wait-for-storage` if the mount is supplied through another path that `findmnt` cannot identify.
 

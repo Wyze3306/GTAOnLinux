@@ -1,18 +1,18 @@
 use crate::{
     audio::Audio,
     display::Display,
+    local_files::{LocalFiles, TITLE_SHA256, sha256_file},
     paths::{Paths, make_dir},
 };
 use std::{
     fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const TITLE: &str = "game_scarlett_master.exe";
-// Xbox Series 1.0.2.1, identified in AnyXboxX docs/research/first-boot-1021.md.
-const TITLE_SHA256: &str = "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993";
 const RUNTIME_FILES: &[&str] = &[
     "victory.exe",
     "dxgi.dll",
@@ -23,10 +23,12 @@ const RUNTIME_FILES: &[&str] = &[
 
 pub enum Mode {
     Bind,
+    Shaders,
     Play {
         headless: bool,
         auto_start: bool,
         series_s: bool,
+        nvidia_8gb: bool,
         wait_for_storage: bool,
     },
 }
@@ -34,18 +36,8 @@ pub enum Mode {
 fn verify_title(dir: &Path) -> Result<(), String> {
     let exe = dir.join(TITLE);
     let input = File::open(&exe).map_err(|e| format!("Cannot open {}: {e}", exe.display()))?;
-    let hash = Command::new("sha256sum")
-        .stdin(input)
-        .output()
-        .map_err(|e| format!("sha256sum: {e}"))?;
-    if !hash.status.success() {
-        return Err(format!("Could not finish reading {}.", exe.display()));
-    }
-    if String::from_utf8_lossy(&hash.stdout)
-        .split_whitespace()
-        .next()
-        != Some(TITLE_SHA256)
-    {
+    let hash = sha256_file(input).map_err(|e| format!("Cannot hash {}: {e}", exe.display()))?;
+    if hash != TITLE_SHA256 {
         return Err("The executable differs from the published Xbox Series 1.0.2.1 build. Check the installation and verified storage.".into());
     }
     Ok(())
@@ -59,7 +51,7 @@ fn set(cmd: &mut Command, key: &str, value: &str) {
     cmd.args(["--setenv", key, value]);
 }
 
-fn system_mounts(cmd: &mut Command) -> Result<(), String> {
+fn system_mounts(cmd: &mut Command, graphics: bool) -> Result<(), String> {
     cmd.args([
         "--unshare-all",
         "--die-with-parent",
@@ -110,6 +102,11 @@ fn system_mounts(cmd: &mut Command) -> Result<(), String> {
     ] {
         cmd.args(["--ro-bind-try", file, file]);
     }
+    if !graphics {
+        return Ok(());
+    }
+    // Wine can use a private kernel instance for Windows events, mutexes and waits.
+    cmd.args(["--dev-bind-try", "/dev/ntsync", "/dev/ntsync"]);
     for entry in fs::read_dir("/dev").map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
@@ -154,16 +151,87 @@ fn uses_verified_mount(game: &Path) -> bool {
         })
 }
 
+fn shader_summary(log: impl BufRead) -> Result<String, String> {
+    let mut totals = None;
+    let mut scanned = false;
+    for line in log.lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if let Some((ready, rest)) = line.split_once(" shaders in the cache, ")
+            && let Some((failed, _)) = rest.split_once(" do not translate, ")
+        {
+            totals = ready.parse::<u64>().ok().zip(failed.parse::<u64>().ok());
+        }
+        scanned |= line.starts_with("file scan complete: files read 1, skipped 0 (");
+    }
+    match (scanned, totals) {
+        (true, Some((ready, failed))) if ready > 0 => Ok(format!(
+            "{ready} shaders available in the cache. {failed} could not be translated."
+        )),
+        (true, Some((0, failed))) => Err(format!(
+            "The archive produced no usable shader translations ({failed} unsupported)."
+        )),
+        _ => Err("The engine did not report a complete scan of shaders.rpf.".into()),
+    }
+}
+
+fn native_shaders(paths: &Paths, profile: &Path, archive: &Path) -> Result<(), String> {
+    let helper = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("gta-native-shaders");
+    if !helper.is_file() {
+        return Err(format!(
+            "Install the native shader compiler at {}.",
+            helper.display()
+        ));
+    }
+    if !profile.is_file() {
+        return Err(format!(
+            "Missing calibrated shader profile {}.",
+            profile.display()
+        ));
+    }
+    let cache = paths.cache.join("shaders");
+    make_dir(&cache)?;
+    let mut cmd = Command::new("bwrap");
+    system_mounts(&mut cmd, false)?;
+    cmd.args(["--dir", "/input"]);
+    bind(&mut cmd, "--ro-bind", &helper, "/engine/gta-native-shaders");
+    bind(&mut cmd, "--ro-bind", profile, "/input/profile");
+    bind(&mut cmd, "--ro-bind", archive, "/input/shaders.rpf");
+    bind(&mut cmd, "--bind", &cache, "/cache");
+    set(&mut cmd, "HOME", "/home/player");
+    let status = cmd
+        .args([
+            "--chdir",
+            "/tmp",
+            "--",
+            "/engine/gta-native-shaders",
+            "compile",
+            "--profile",
+            "/input/profile",
+            "--cache-dir",
+            "/cache",
+            "/input/shaders.rpf",
+        ])
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("Native shader compilation stopped with {status}."));
+    }
+    println!("Shader cache: {}", cache.display());
+    Ok(())
+}
+
 pub fn run(mode: Mode) -> Result<(), String> {
     let paths = Paths::load()?;
-    for name in RUNTIME_FILES {
-        let file = paths.runtime.join(name);
-        if !file.is_file() {
-            return Err(format!("Missing runtime component {}.", file.display()));
-        }
-    }
+    let first_file = if matches!(mode, Mode::Shaders) {
+        "shaders.rpf"
+    } else {
+        TITLE
+    };
     if let Some(helper) = &paths.storage_start
-        && !paths.game.join(TITLE).is_file()
+        && !paths.game.join(first_file).is_file()
     {
         let status = Command::new(helper)
             .status()
@@ -172,12 +240,38 @@ pub fn run(mode: Mode) -> Result<(), String> {
             return Err(format!("Game storage failed to start: {status}"));
         }
     }
-    verify_title(&paths.game)?;
-    if matches!(mode, Mode::Play { .. }) {
-        for name in ["levels.rpf", "shaders.rpf"] {
-            if !paths.game.join(name).is_file() {
-                return Err(format!("Missing game archive {name}."));
-            }
+    let only = match mode {
+        Mode::Bind => Some(Path::new(TITLE)),
+        Mode::Shaders => Some(Path::new("shaders.rpf")),
+        Mode::Play { .. } => None,
+    };
+    let local = LocalFiles::load(paths.local_game_cache.as_deref(), &paths.game, only);
+    let bindings: Vec<_> = local.iter().collect();
+    if !matches!(mode, Mode::Shaders) && !bindings.iter().any(|(name, _)| *name == Path::new(TITLE))
+    {
+        verify_title(&paths.game)?;
+    }
+    let archives: &[&str] = match mode {
+        Mode::Bind => &[],
+        Mode::Shaders => &["shaders.rpf"],
+        Mode::Play { .. } => &["levels.rpf", "shaders.rpf"],
+    };
+    for name in archives {
+        if !paths.game.join(name).is_file() {
+            return Err(format!("Missing game archive {name}."));
+        }
+    }
+    let origin_shader = paths.game.join("shaders.rpf");
+    let shader = local.get("shaders.rpf").unwrap_or(&origin_shader);
+    if matches!(mode, Mode::Shaders)
+        && let Some(profile) = &paths.native_shader_profile
+    {
+        return native_shaders(&paths, profile, shader);
+    }
+    for name in RUNTIME_FILES {
+        let file = paths.runtime.join(name);
+        if !file.is_file() {
+            return Err(format!("Missing runtime component {}.", file.display()));
         }
     }
     let prefix = paths.state.join("prefix");
@@ -199,12 +293,17 @@ pub fn run(mode: Mode) -> Result<(), String> {
     make_dir(&output)?;
     println!("Session files: {}", run.display());
     let display = match mode {
-        Mode::Play { headless, .. } => Some(Display::start(&run, headless)?),
+        Mode::Play { headless, .. } => Some(Display::start(&run, headless, (1280, 720))?),
+        Mode::Shaders => Some(Display::start(&run, true, (320, 200))?),
         Mode::Bind => None,
     };
-    let audio = display.as_ref().map(|_| Audio::start(&run)).transpose()?;
+    let audio = if matches!(mode, Mode::Play { .. }) {
+        Some(Audio::start(&run)?)
+    } else {
+        None
+    };
     let mut cmd = Command::new("bwrap");
-    system_mounts(&mut cmd)?;
+    system_mounts(&mut cmd, true)?;
     if let Some(icd) = &paths.vulkan_icd {
         if !icd.is_file() {
             return Err(format!("Missing Vulkan driver manifest {}.", icd.display()));
@@ -222,7 +321,17 @@ pub fn run(mode: Mode) -> Result<(), String> {
         cmd.arg("--setenv").arg("VK_ICD_FILENAMES").arg(icd);
         set(&mut cmd, "VICTORY_D3D12_ADAPTER", "0");
     }
-    bind(&mut cmd, "--ro-bind", &paths.game, "/game");
+    if matches!(mode, Mode::Shaders) {
+        cmd.args(["--dir", "/game"]);
+        bind(&mut cmd, "--ro-bind", shader, "/game/shaders.rpf");
+    } else {
+        bind(&mut cmd, "--ro-bind", &paths.game, "/game");
+        for (name, copy) in bindings {
+            cmd.arg("--ro-bind")
+                .arg(copy)
+                .arg(Path::new("/game").join(name));
+        }
+    }
     for name in RUNTIME_FILES
         .iter()
         .copied()
@@ -291,25 +400,50 @@ pub fn run(mode: Mode) -> Result<(), String> {
         // The internal upscaler runs without a desktop FidelityFX SDK installation.
         set(&mut cmd, "VICTORY_UPSCALER", "6");
     }
-    let wine = if Path::new("/usr/lib/wine/wine64").is_file() {
+    if matches!(
+        mode,
+        Mode::Play {
+            nvidia_8gb: true,
+            ..
+        }
+    ) {
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        for (key, value) in crate::game_profile::nvidia_8gb(cpus) {
+            set(&mut cmd, key, value);
+        }
+    }
+    let wine = if let Some(root) = &paths.wine_root {
+        let launcher = if root.join("bin/wine64").is_file() {
+            "/wine/bin/wine64"
+        } else if root.join("bin/wine").is_file() {
+            "/wine/bin/wine"
+        } else {
+            return Err("The selected Wine directory has no bin/wine64 or bin/wine.".into());
+        };
+        if !root.join("bin/wineserver").is_file() {
+            return Err("The selected Wine directory has no bin/wineserver.".into());
+        }
+        bind(&mut cmd, "--ro-bind", root, "/wine");
+        set(&mut cmd, "PATH", "/wine/bin:/usr/bin:/bin");
+        set(&mut cmd, "WINESERVER", "/wine/bin/wineserver");
+        set(&mut cmd, "LD_LIBRARY_PATH", "/wine/lib64:/wine/lib");
+        launcher
+    } else if Path::new("/usr/lib/wine/wine64").is_file() {
         "/usr/lib/wine/wine64"
     } else {
         "wine"
     };
-    cmd.args([
-        "--chdir",
-        "/engine",
-        "--",
-        wine,
-        "/engine/victory.exe",
-        "run",
-        r"Z:\game\game_scarlett_master.exe",
-    ]);
-    if matches!(mode, Mode::Play { .. }) {
-        cmd.arg("--execute");
-    }
-    if series_s {
-        cmd.args(["--console", "series-s"]);
+    cmd.args(["--chdir", "/engine", "--", wine, "/engine/victory.exe"]);
+    if matches!(mode, Mode::Shaders) {
+        cmd.args(["shaders", "--jobs", "2", r"Z:\game\shaders.rpf"]);
+    } else {
+        cmd.args(["run", r"Z:\game\game_scarlett_master.exe"]);
+        if matches!(mode, Mode::Play { .. }) {
+            cmd.arg("--execute");
+        }
+        if series_s {
+            cmd.args(["--console", "series-s"]);
+        }
     }
     let logfile = run.join("runtime.log");
     let log = File::create(&logfile).map_err(|e| e.to_string())?;
@@ -328,6 +462,20 @@ pub fn run(mode: Mode) -> Result<(), String> {
             .status()
             .map_err(|e| format!("Could not start bubblewrap: {e}"))?
     };
+    if matches!(mode, Mode::Shaders) {
+        let finished = File::open(&logfile)
+            .map_err(|e| e.to_string())
+            .and_then(|file| shader_summary(BufReader::new(file)));
+        match finished {
+            Ok(summary) => println!("{summary}"),
+            Err(reason) => {
+                return Err(format!(
+                    "{reason} Process {result}. See {}.",
+                    logfile.display()
+                ));
+            }
+        }
+    }
     if !result.success() {
         return Err(format!(
             "Runtime stopped with {result}. See {}.",
@@ -336,4 +484,27 @@ pub fn run(mode: Mode) -> Result<(), String> {
     }
     println!("Runtime exited. Log: {}", logfile.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shader_summary;
+
+    #[test]
+    fn confirms_a_complete_shader_scan_and_reports_partial_translation() {
+        let complete = "file scan complete: files read 1, skipped 0 (walk errors 0)\n";
+        let totals = "8 shaders in the cache, 2 do not translate, 91 s\n";
+        let log = format!("1000 shaders in the cache, 30 s\n{totals}{complete}");
+        assert_eq!(
+            shader_summary(log.as_bytes()).unwrap(),
+            "8 shaders available in the cache. 2 could not be translated."
+        );
+        assert!(shader_summary(totals.as_bytes()).is_err());
+        assert!(
+            shader_summary(
+                format!("0 shaders in the cache, 1 do not translate, 2 s\n{complete}").as_bytes()
+            )
+            .is_err()
+        );
+    }
 }

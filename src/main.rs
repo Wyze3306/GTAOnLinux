@@ -1,6 +1,8 @@
 mod audio;
 mod display;
+mod game_profile;
 mod launch;
+mod local_files;
 mod measure;
 mod paths;
 mod storage_wait;
@@ -9,7 +11,8 @@ use std::{env, path::Path, process::ExitCode};
 
 const HELP: &str = "\
 gtaonlinux bind
-gtaonlinux play [--series-s] [--headless] [--auto-start] [--wait-for-storage]
+gtaonlinux shaders
+gtaonlinux play [--series-s] [--nvidia-8gb] [--headless] [--auto-start] [--wait-for-storage]
 gtaonlinux snapshot <running-session-directory>
 gtaonlinux measure <frametime.csv> <first-present> <last-present>
 
@@ -37,16 +40,19 @@ fn cli() -> Result<(), String> {
             );
         }
         Some("bind") if args.len() == 1 => launch::run(launch::Mode::Bind)?,
+        Some("shaders") if args.len() == 1 => launch::run(launch::Mode::Shaders)?,
         Some("play") => {
             let mut headless = false;
             let mut auto_start = false;
             let mut series_s = false;
+            let mut nvidia_8gb = false;
             let mut wait_for_storage = false;
             for arg in &args[1..] {
                 match arg.to_str() {
                     Some("--headless") if !headless => headless = true,
                     Some("--auto-start") if !auto_start => auto_start = true,
                     Some("--series-s") if !series_s => series_s = true,
+                    Some("--nvidia-8gb") if !nvidia_8gb => nvidia_8gb = true,
                     Some("--wait-for-storage") if !wait_for_storage => wait_for_storage = true,
                     _ => return Err(format!("Unexpected play option {arg:?}.\n{HELP}")),
                 }
@@ -55,6 +61,7 @@ fn cli() -> Result<(), String> {
                 headless,
                 auto_start,
                 series_s,
+                nvidia_8gb,
                 wait_for_storage,
             })?;
         }
