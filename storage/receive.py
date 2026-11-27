@@ -77,7 +77,8 @@ settings = {
     'unchoke_slots_limit': 0, 'allowed_fast_set_size': 0,
     'connections_limit': 100, 'download_rate_limit': 48 * 1024**2,
     'request_timeout': options.request_timeout,
-    'alert_mask': int(lt.alert.category_t.error_notification | lt.alert.category_t.storage_notification | lt.alert.category_t.status_notification),
+    'alert_mask': int(lt.alert.category_t.error_notification | lt.alert.category_t.storage_notification |
+                      lt.alert.category_t.status_notification | lt.alert.category_t.piece_progress_notification),
     'aio_threads': 3, 'enable_dht': not metainfo.priv(),
     'apply_ip_filter_to_trackers': True,
 }
@@ -133,7 +134,9 @@ while not stopping:
                  received=status.total_payload_download, uploaded=status.total_payload_upload,
                  bytes_per_sec=status.download_payload_rate, peers=status.num_peers, seeds=status.num_seeds,
                  trackers=len(params.trackers), complete=complete, finished=finished, timestamp=int(time.time()),
-                 request_timeout_seconds=request_timeout, audio_ahead_pieces=options.audio_ahead_pieces)
+                 request_timeout_seconds=request_timeout, audio_ahead_pieces=options.audio_ahead_pieces,
+                 failed_bytes=status.total_failed_bytes, redundant_bytes=status.total_redundant_bytes,
+                 waiting_pieces=reader.update_progress(status.total_wanted_done))
     stats["files"] = {name: {"verified": progress[i], "size": fs.file_size(i), "priority": priorities[i]}
                       for i, name in enumerate(names) if priorities[i]}
     atomic(report/'progress.json', json.dumps(stats, indent=2).encode())

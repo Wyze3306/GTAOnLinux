@@ -1,14 +1,27 @@
-use super::{Freezer, PAUSE_AFTER};
+use super::{Freezer, PAUSE_AFTER, Reads, Request};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 const MAX_READ: usize = 4 << 20;
+
+fn current_tid() -> Option<u32> {
+    fs::read_link("/proc/thread-self")
+        .ok()?
+        .file_name()?
+        .to_str()?
+        .parse()
+        .ok()
+}
 
 #[derive(Clone, Eq, PartialEq)]
 struct ArchiveRead {
@@ -142,6 +155,20 @@ impl TitleThread {
 }
 
 impl ArchiveRead {
+    fn matches_worker_syscall(&self, tid: u32) -> bool {
+        let task = PathBuf::from(format!("/proc/self/task/{tid}"));
+        let Some((fd, _, length, offset)) = fs::read_to_string(task.join("syscall"))
+            .ok()
+            .and_then(|line| pread_args(&line))
+        else {
+            return false;
+        };
+        offset >= self.offset
+            && offset + length as u64 <= self.offset + self.length as u64
+            && fs::metadata(task.join("fd").join(fd.to_string()))
+                .is_ok_and(|meta| (meta.dev(), meta.ino()) == (self.device, self.inode))
+    }
+
     fn read_outside_scope(&self, game_root: &Path) -> io::Result<()> {
         // O_NOFOLLOW and O_NONBLOCK also prevent an unexpected link or FIFO at
         // the configured mount from redirecting or stalling the worker at open.
@@ -172,6 +199,8 @@ pub(super) struct Probe {
     candidate: Option<(ArchiveRead, Instant)>,
     attempted: Option<ArchiveRead>,
     worker: Option<JoinHandle<io::Result<()>>>,
+    worker_tid: Arc<AtomicU32>,
+    events: Reads,
 }
 
 impl Probe {
@@ -183,7 +212,34 @@ impl Probe {
             candidate: None,
             attempted: None,
             worker: None,
+            worker_tid: Arc::new(AtomicU32::new(0)),
+            events: Reads::default(),
         }
+    }
+
+    pub(super) fn reader_events(&mut self, request: &Request) -> Option<&mut Reads> {
+        if self
+            .worker
+            .as_ref()
+            .is_none_or(|worker| worker.is_finished())
+        {
+            return None;
+        }
+        let tid = self.worker_tid.load(Ordering::Acquire);
+        if tid == 0 {
+            return None;
+        }
+        // Some FUSE implementations report the process rather than its task.
+        // In that case verify the actual worker syscall before admitting a new ID.
+        let worker = request.pid == tid
+            || (request.pid == std::process::id()
+                && (self.events.pending.contains_key(request)
+                    || self.events.done.contains(request)
+                    || self
+                        .attempted
+                        .as_ref()
+                        .is_some_and(|source| source.matches_worker_syscall(tid))));
+        worker.then_some(&mut self.events)
     }
 
     pub(super) fn waiting(
@@ -267,11 +323,17 @@ impl Probe {
         }
         let root = self.root.clone();
         let source = read.clone();
-        self.worker = Some(
-            thread::Builder::new()
-                .name("archive-read".into())
-                .spawn(move || source.read_outside_scope(&root))?,
-        );
+        self.events = Reads::default();
+        self.worker_tid.store(0, Ordering::Release);
+        let worker_tid = self.worker_tid.clone();
+        self.worker = Some(thread::Builder::new().name("archive-read".into()).spawn(
+            move || {
+                if let Some(tid) = current_tid() {
+                    worker_tid.store(tid, Ordering::Release);
+                }
+                source.read_outside_scope(&root)
+            },
+        )?);
         writeln!(
             log,
             "[storage-wait] Title thread blocked in pread64. Matching {} bytes at {} in {} outside the game scope.",
@@ -399,21 +461,61 @@ mod tests {
         };
         let mut probe = Probe::new(&dir.0);
         let (done, waiting) = mpsc::channel();
+        let (started, worker_id) = mpsc::channel();
+        let worker_tid = probe.worker_tid.clone();
         probe.worker = Some(thread::spawn(move || {
+            let tid = current_tid().unwrap();
+            worker_tid.store(tid, Ordering::Release);
+            started.send(tid).unwrap();
             waiting.recv().unwrap();
             Ok(())
         }));
+        let tid = worker_id.recv().unwrap();
         let mut boot = Boot {
             unit: "test.scope",
             capture: dir.0.join("frametime.csv"),
             reads: Reads::default(),
             probe,
         };
-        let socket = UnixDatagram::unbound().unwrap();
+        let (events, socket) = UnixDatagram::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
         let mut log = File::create(dir.0.join("log")).unwrap();
         assert!(boot.tick(&mut game, &socket, &mut log).unwrap());
         assert_eq!(fs::read(&path).unwrap(), b"1");
+        use super::super::{MAX_WAIT, Wait};
+        let before = Instant::now();
+        let old = Wait {
+            since: before - 2 * MAX_WAIT,
+            last_progress: before - MAX_WAIT + Duration::from_secs(1),
+        };
+        game.freezer.as_mut().unwrap().requested = Some(old);
+        events.send(format!("P sample {tid}").as_bytes()).unwrap();
+        assert!(boot.tick(&mut game, &socket, &mut log).unwrap());
+        assert_eq!(
+            game.freezer
+                .as_ref()
+                .unwrap()
+                .requested
+                .unwrap()
+                .last_progress,
+            old.last_progress
+        );
+        events.send(format!("B sample {tid}").as_bytes()).unwrap();
+        events.send(format!("P sample {tid}").as_bytes()).unwrap();
+        assert!(boot.tick(&mut game, &socket, &mut log).unwrap());
+        assert!(
+            game.freezer
+                .as_ref()
+                .unwrap()
+                .requested
+                .unwrap()
+                .last_progress
+                >= before
+        );
+        assert!(boot.reads.pending.is_empty());
+        events.send(format!("E sample {tid}").as_bytes()).unwrap();
+        assert!(boot.tick(&mut game, &socket, &mut log).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"1"); // only the actual worker releases this wait
         done.send(()).unwrap();
         let limit = Instant::now() + Duration::from_secs(2);
         while boot.probe.worker.is_some() {

@@ -205,6 +205,23 @@ pub fn run(mode: Mode) -> Result<(), String> {
     let audio = display.as_ref().map(|_| Audio::start(&run)).transpose()?;
     let mut cmd = Command::new("bwrap");
     system_mounts(&mut cmd)?;
+    if let Some(icd) = &paths.vulkan_icd {
+        if !icd.is_file() {
+            return Err(format!("Missing Vulkan driver manifest {}.", icd.display()));
+        }
+        // Keep relative driver library paths valid beside the selected manifest.
+        // The system library directories are already visible to the graphics driver.
+        let directory = icd.parent().ok_or("Invalid Vulkan manifest directory.")?;
+        if !directory.starts_with("/usr") && directory != Path::new("/etc/vulkan/icd.d") {
+            return Err(
+                "Choose a system-installed Vulkan driver manifest under /usr or /etc/vulkan/icd.d."
+                    .into(),
+            );
+        }
+        cmd.arg("--setenv").arg("VK_DRIVER_FILES").arg(icd);
+        cmd.arg("--setenv").arg("VK_ICD_FILENAMES").arg(icd);
+        set(&mut cmd, "VICTORY_D3D12_ADAPTER", "0");
+    }
     bind(&mut cmd, "--ro-bind", &paths.game, "/game");
     for name in RUNTIME_FILES
         .iter()

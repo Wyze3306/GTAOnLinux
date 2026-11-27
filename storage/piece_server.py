@@ -1,6 +1,6 @@
 """Read-only, piece-verified HTTP ranges for a running libtorrent session."""
 
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from concurrent.futures import Future, TimeoutError
 from hashlib import sha1
 from http.server import BaseHTTPRequestHandler
@@ -17,14 +17,31 @@ import libtorrent as lt
 
 
 READ_TIMEOUT = 180
+HEARTBEAT_TIMEOUT = 45
+CONTINUATION_GRACE = 12
 ALERT_RETRY = 5
+WIRE_BLOCK = 16 << 10
+
+
+class PieceWaiting(TimeoutError):
+    def __init__(self, piece, verified, blocks):
+        super().__init__(f"Waiting for piece {piece}")
+        self.piece = piece
+        self.verified = verified
+        self.blocks = blocks
 
 
 class PendingPiece:
-    def __init__(self):
+    def __init__(self, priority=0):
         self.future = Future()
-        self.waiters = 0
-        self.retry_at = time.monotonic() + ALERT_RETRY
+        self.original_priority = priority
+        self.foreground = 0
+        self.speculative = 0
+        self.critical = False
+        self.resume_until = 0
+        self.started = time.monotonic()
+        self.retry_at = self.started + ALERT_RETRY
+        self.received_blocks = 0
 
 
 class PieceWindow:
@@ -63,6 +80,7 @@ class PieceServer:
         self.lock = threading.Lock()
         self.cache = OrderedDict()
         self.pending = {}
+        self.verified = 0
         self.closed = False
         self.files = {}
         self.audio_index = None
@@ -113,17 +131,66 @@ class PieceServer:
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
 
     def prefetch_heads(self):
-        if self.audio_window:
-            with self.lock:
+        with self.lock:
+            if self.audio_window:
                 self.audio_window.fill()
-        self.active_heads = {p for p in self.active_heads if not self.handle.have_piece(p)}
-        while self.heads and len(self.active_heads) < 3:
-            piece = self.heads.popleft()
-            if not self.handle.have_piece(piece):
-                self.handle.set_piece_deadline(piece, 15000)
-                self.active_heads.add(piece)
+            self.active_heads = {p for p in self.active_heads if not self.handle.have_piece(p)}
+            while self.heads and len(self.active_heads) < 3:
+                piece = self.heads.popleft()
+                if not self.handle.have_piece(piece):
+                    self.handle.piece_priority(piece, 7)
+                    self.active_heads.add(piece)
 
-    def piece(self, index, background=False, audio=False):
+    def release_unused(self, index, request, now):
+        # The caller holds self.lock. A heartbeat keeps a single critical request
+        # alive across the short gap before its next HTTP connection.
+        if request.foreground or request.resume_until > now:
+            return
+        if not self.handle.have_piece(index):
+            if request.critical:
+                # Libtorrent resets the priority to 1 when removing a deadline.
+                self.handle.reset_piece_deadline(index)
+            in_window = self.audio_window and index in self.audio_window.active
+            keep_high = request.speculative or index in self.active_heads or in_window
+            self.handle.piece_priority(index, 7 if keep_high else request.original_priority)
+        request.critical = False
+        if not request.speculative:
+            del self.pending[index]
+
+    def update_progress(self, verified):
+        now = time.monotonic()
+        with self.lock:
+            self.verified = max(self.verified, verified)
+            for index, request in list(self.pending.items()):
+                if not request.foreground and (request.critical or not request.speculative):
+                    self.release_unused(index, request, now)
+            waiting = dict(self.pending)
+        if not waiting:
+            return {}
+        # The Python binding also includes endpoints in its block records. Only
+        # state counters for outstanding reads leave this method.
+        partials = {p['piece_index']: p for p in self.handle.get_download_queue() if p['piece_index'] in waiting}
+        copies = self.handle.piece_availability()
+        result = {}
+        for index, request in waiting.items():
+            partial = partials.get(index, {})
+            states = Counter(b['state'] for b in partial.get('blocks', ()))
+            total = (self.info.piece_size(index) + WIRE_BLOCK - 1) // WIRE_BLOCK
+            have = self.handle.have_piece(index)
+            received = total if have else states[2] + states[3]  # writing and finished
+            with self.lock:
+                if self.pending.get(index) is not request:
+                    continue
+                request.received_blocks = received
+                result[index] = dict(foreground=request.foreground, speculative=request.speculative,
+                                     deadline=request.critical, age_seconds=round(now - request.started, 1),
+                                     have=have, received=received, requested=states[1], total=total,
+                                     advertised_copies=copies[index] if index < len(copies) else None)
+        return result
+
+    def piece(self, index, background=False, audio=False, *, deadline=None, heartbeat=False):
+        if deadline is None:
+            deadline = time.monotonic() + READ_TIMEOUT
         with self.lock:
             if self.closed:
                 raise OSError("Transfer stopped")
@@ -133,24 +200,34 @@ class PieceServer:
             request = self.pending.get(index)
             available = self.handle.have_piece(index)
             if request is None:
-                request = self.pending[index] = PendingPiece()
+                request = self.pending[index] = PendingPiece(self.handle.piece_priority(index))
                 if available:
                     self.handle.read_piece(index)
-                else:
-                    # The read_piece_alert arrives only once this piece is available.
-                    self.handle.set_piece_deadline(index, 5000 if background else 0,
-                                                   lt.torrent_handle.alert_when_available)
-            elif not background and not available:
-                self.handle.set_piece_deadline(index, 0, lt.torrent_handle.alert_when_available)
-            if audio and not background and not available:
-                self.audio_window.move(index)
-            request.waiters += 1
-        deadline = time.monotonic() + READ_TIMEOUT
+                elif background:
+                    self.handle.piece_priority(index, 7)
+            if background:
+                request.speculative += 1
+            else:
+                request.foreground += 1
+                if not available and not request.critical:
+                    # A piece_finished_alert triggers read_piece. Omitting the
+                    # alert flag also avoids a spurious disk error on cancellation.
+                    self.handle.set_piece_deadline(index, 0)
+                    request.critical = True
+                    if audio:
+                        self.audio_window.move(index)
         try:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError("Piece is unavailable")
+                    with self.lock:
+                        if request.future.done():
+                            return request.future.result()
+                        if self.handle.have_piece(index):
+                            raise OSError("Reading the verified piece from disk timed out")
+                        if heartbeat and not background:
+                            request.resume_until = time.monotonic() + CONTINUATION_GRACE
+                        raise PieceWaiting(index, self.verified, request.received_blocks)
                 try:
                     return request.future.result(timeout=min(remaining, ALERT_RETRY))
                 except TimeoutError:
@@ -164,11 +241,19 @@ class PieceServer:
                                 self.handle.read_piece(index)
         finally:
             with self.lock:
-                request.waiters -= 1
-                if not request.waiters and self.pending.get(index) is request:
-                    del self.pending[index]
+                if background:
+                    request.speculative -= 1
+                else:
+                    request.foreground -= 1
+                if self.pending.get(index) is request:
+                    self.release_unused(index, request, time.monotonic())
 
     def accept(self, alert):
+        if isinstance(alert, lt.piece_finished_alert):
+            with self.lock:
+                if alert.piece_index in self.pending:
+                    self.handle.read_piece(alert.piece_index)
+            return
         if not isinstance(alert, lt.read_piece_alert):
             return
         index = alert.piece
@@ -190,14 +275,15 @@ class PieceServer:
                 self.cache.popitem(last=False)
             future.set_result(data)
 
-    def read(self, index, start, end, background=False):
+    def read(self, index, start, end, background=False, heartbeat=False):
         base, _ = self.files[index]
         piece_size = self.info.piece_length()
+        deadline = time.monotonic() + (HEARTBEAT_TIMEOUT if heartbeat and not background else READ_TIMEOUT)
         position = base + start
         parts = []
         while position <= base + end:
             number, offset = divmod(position, piece_size)
-            data = self.piece(number, background, index == self.audio_index)
+            data = self.piece(number, background, index == self.audio_index, deadline=deadline, heartbeat=heartbeat)
             length = min(len(data) - offset, base + end + 1 - position)
             parts.append(data[offset:offset + length])
             position += length
@@ -256,8 +342,17 @@ class RangeHandler(BaseHTTPRequestHandler):
         if not 0 <= start <= end < size or end - start >= (4 << 20):
             self.reply(416, **{"Content-Range": f"bytes */{size}"})
             return
+        background = self.headers.get("X-Read-Ahead") == "1"
+        heartbeat = self.headers.get("X-Storage-Wait") == "1"
         try:
-            data = reader.read(index, start, end, self.headers.get("X-Read-Ahead") == "1")
+            data = reader.read(index, start, end, background, heartbeat)
+        except PieceWaiting as error:
+            headers = {"Retry-After": "1"}
+            if not background:
+                headers.update({"X-Storage-State": "waiting", "X-Storage-Progress": str(error.verified),
+                                "X-Storage-Piece": str(error.piece), "X-Storage-Piece-Blocks": str(error.blocks)})
+            self.reply(503, **headers)
+            return
         except (TimeoutError, OSError, RuntimeError) as error:
             logging.warning("Read unavailable on file %d [%d,%d]: %s", index, start, end, error)
             self.reply(503, **{"Retry-After": "1"})

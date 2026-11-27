@@ -10,6 +10,7 @@ pub struct Paths {
     pub state: PathBuf,
     pub cache: PathBuf,
     pub storage_start: Option<PathBuf>,
+    pub vulkan_icd: Option<PathBuf>,
 }
 
 fn xdg(variable: &str, fallback: &str) -> Result<PathBuf, String> {
@@ -46,7 +47,7 @@ impl Paths {
             let path = PathBuf::from(path.trim());
             if !matches!(
                 key,
-                "game" | "runtime" | "state" | "cache" | "storage_start"
+                "game" | "runtime" | "state" | "cache" | "storage_start" | "vulkan_icd"
             ) || !path.is_absolute()
                 || values.insert(key, path).is_some()
             {
@@ -72,6 +73,7 @@ impl Paths {
             state,
             cache,
             storage_start: values.remove("storage_start"),
+            vulkan_icd: values.remove("vulkan_icd"),
         })
     }
 }

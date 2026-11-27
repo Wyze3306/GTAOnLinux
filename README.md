@@ -37,6 +37,8 @@ cache=/path/to/large-volume/gtaonlinux-shader-cache
 
 The optional `state` path defaults to `$XDG_DATA_HOME/gtaonlinux/state` or `~/.local/share/gtaonlinux/state`. Keep the Wine prefix on a Linux filesystem. The cache and game can use separate volumes. `GTAONLINUX_CONFIG` selects another configuration.
 
+On a PC with one physical GPU, `vulkan_icd` can select its system-installed Vulkan driver manifest. The runtime then opens hardware adapter 0 from that driver. The tested NVIDIA system uses `vulkan_icd=/usr/share/vulkan/icd.d/nvidia_icd.json`.
+
 For a remote installation, `storage_start` can point to an executable you configure to run the storage start command. The launcher invokes it when the game executable is unavailable.
 
 ## Run
@@ -50,7 +52,7 @@ gtaonlinux play
 
 `play --auto-start` enables the runtime's startup button presses. `play --headless` selects Weston's offscreen backend. `play --series-s` selects the smaller console memory profile and the title's internal upscaler. The default is Series X. Each launch prints the path to a new session directory containing `runtime.log` and, during play, `weston.log`.
 
-When the game runs from the project's verified mount, the launcher starts the game in a dedicated systemd user scope. If a startup read takes longer than 1.75 seconds, it pauses that scope while the storage service finishes the outstanding reads. A wait ends after at most 380 seconds. The first complete row in the presentation log ends this feature for the rest of the session. The desktop, compositor, download and other applications continue running throughout. Use `--wait-for-storage` if the mount is supplied through another path that `findmnt` cannot identify.
+When the game runs from the project's verified mount, the launcher starts the game in a dedicated systemd user scope. If a startup read takes longer than 1.75 seconds, it pauses that scope while the storage service finishes the outstanding reads. A growing verified download or a newly received block can extend the wait. After 380 seconds without progress the supervisor releases the game. The first complete row in the presentation log ends this feature for the rest of the session. The desktop, compositor, download and other applications continue running throughout. Use `--wait-for-storage` if the mount is supplied through another path that `findmnt` cannot identify.
 
 ## Check gameplay and frame rate
 

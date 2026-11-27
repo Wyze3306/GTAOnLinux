@@ -20,20 +20,103 @@ import libtorrent as lt
 import piece_server
 
 
-def make_torrent(work, entries):
+def make_torrent(work, entries, piece_size=16384):
     files = lt.file_storage()
     for relative, data in entries:
         file = work / relative
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(data)
         files.add_file(relative, len(data))
-    torrent = lt.create_torrent(files, 16384, lt.create_torrent.v1_only)
+    torrent = lt.create_torrent(files, piece_size, lt.create_torrent.v1_only)
     torrent.set_priv(True)
     lt.set_piece_hashes(torrent, str(work))
     return lt.bencode(torrent.generate())
 
 
 class ProjectionTest(unittest.TestCase):
+    def test_heartbeat_keeps_only_the_active_player_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            size = 65536
+            data = bytes(range(251)) * 800
+            info = lt.torrent_info(lt.bdecode(make_torrent(root / "seed", [("fixture/Game/t.rpf", data)], size)))
+            priorities = {}
+            deadlines, resets = [], []
+            states = [3, 1, 0, 0]
+
+            def priority(index, value=None):
+                if value is not None:
+                    priorities[index] = value
+                return priorities.get(index, 6)
+
+            handle = SimpleNamespace(have_piece=lambda index: index == 0,
+                                     piece_priority=priority,
+                                     set_piece_deadline=lambda index, ms: deadlines.append((index, ms)),
+                                     reset_piece_deadline=lambda index: resets.append(index),
+                                     piece_availability=lambda: [3, 3, 3, 3],
+                                     get_download_queue=lambda: [{"piece_index": 1,
+                                         "blocks": [{"state": state} for state in states]}])
+            reader = piece_server.PieceServer(handle, info, root, Path("fixture/Game"))
+            reader.cache[0] = data[:size]
+
+            def fetch(headers):
+                with socket.socket(socket.AF_UNIX) as stream:
+                    stream.settimeout(4)
+                    stream.connect(str(reader.path))
+                    client = HTTPConnection("localhost")
+                    client.sock = stream
+                    client.request("GET", "/file/0", headers={"Range": f"bytes={size - 2}-{size + 1}", **headers})
+                    response = client.getresponse()
+                    self.assertEqual(response.read(), b"")
+                    return response.status, dict(response.getheaders())
+
+            def sample_when(predicate, verified):
+                end = time.monotonic() + 2
+                while time.monotonic() < end:
+                    sample = reader.update_progress(verified).get(1, {})
+                    if predicate(sample):
+                        return sample
+                    time.sleep(.005)
+                self.fail("Expected the synthetic read to reach its scheduler state")
+
+            with patch.object(piece_server, "HEARTBEAT_TIMEOUT", .18), patch.object(piece_server, "READ_TIMEOUT", 1), \
+                    patch.object(piece_server, "CONTINUATION_GRACE", .13), ThreadPoolExecutor(max_workers=3) as pool:
+                try:
+                    background = pool.submit(fetch, {"X-Read-Ahead": "1", "X-Storage-Wait": "1"})
+                    sample_when(lambda s: s.get("speculative") == 1, size)
+                    self.assertEqual(deadlines, [])
+                    self.assertEqual(priorities[1], 7)
+                    for received in (1, 2):
+                        if received == 2:
+                            states[1] = 2
+                        player = pool.submit(fetch, {"X-Storage-Wait": "1"})
+                        sample = sample_when(lambda s: s.get("foreground") == 1, received * size)
+                        self.assertEqual(sample["received"], received)
+                        self.assertEqual(sample["requested"], 2 - received)
+                        self.assertEqual(sample["advertised_copies"], 3)
+                        status, headers = player.result(timeout=2)
+                        self.assertEqual(status, 503)
+                        self.assertEqual(headers["X-Storage-State"], "waiting")
+                        self.assertEqual(headers["X-Storage-Piece"], "1")
+                        self.assertEqual(headers["X-Storage-Progress"], str(received * size))
+                        self.assertEqual(headers["X-Storage-Piece-Blocks"], str(received))
+                        self.assertFalse(background.done())
+                    self.assertEqual(deadlines, [(1, 0)])
+                    self.assertEqual(resets, [])
+                    sample_when(lambda s: s.get("deadline") is False, 2 * size)
+                    self.assertEqual(resets, [1])
+                    self.assertEqual(priorities[1], 7)
+                    status, headers = background.result(timeout=2)
+                    self.assertEqual(status, 503)
+                    self.assertNotIn("X-Storage-State", headers)
+                    self.assertEqual(priorities[1], 6)
+                    with patch.object(reader, "read", side_effect=OSError("Piece integrity check failed")):
+                        status, headers = fetch({"X-Storage-Wait": "1"})
+                        self.assertEqual(status, 503)
+                        self.assertNotIn("X-Storage-Progress", headers)
+                finally:
+                    reader.close()
+
     def test_audio_window_keeps_two_regular_requests_and_respects_file_end(self):
         complete = {12}
         calls = []
@@ -88,10 +171,13 @@ class ProjectionTest(unittest.TestCase):
         reader = piece_server.PieceServer.__new__(piece_server.PieceServer)
         reader.lock = threading.Lock()
         reader.pending, reader.cache, reader.closed = {}, OrderedDict(), False
+        reader.active_heads, reader.audio_window, reader.verified = set(), None, 0
         reader.info = SimpleNamespace(piece_size=lambda _: len(good), hash_for_piece=lambda _: sha1(good).digest())
         calls = []
         available = False
         reader.handle = SimpleNamespace(have_piece=lambda _: available,
+                                        piece_priority=lambda *_: 6,
+                                        reset_piece_deadline=lambda _: None,
                                         set_piece_deadline=lambda *args: None,
                                         read_piece=lambda piece: calls.append(piece))
         class ReadAlert:
@@ -164,6 +250,8 @@ class ProjectionTest(unittest.TestCase):
                     result = requests.submit(read_missing)
                     pump(lambda _: 1 in reader.pending)
                     self.assertFalse(result.done())
+                    progress = reader.update_progress(0)[1]
+                    self.assertEqual((progress["foreground"], progress["received"], progress["requested"]), (1, 0, 0))
                     handle.add_piece(1, bytes(block), 0)
                     pump(lambda alerts: any(isinstance(a, lt.hash_failed_alert) for a in alerts))
                     self.assertFalse(handle.have_piece(1))

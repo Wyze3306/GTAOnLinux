@@ -47,12 +47,14 @@ journalctl --user -u gtaonlinux-piece-mount -u gtaonlinux-piece-warm -n 30
 ssh "$SERVER" "cat '$REMOTE_STORE/status/progress.json'"
 ```
 
-The receiver asks another peer for an overdue block after 12 seconds. A cold foreground audio read also raises the ordinary priority of at most two pieces from the next eight. Each foreground read still requests its own missing piece immediately. `progress.json` records the active peer timeout and window width. To compare with a 60-second peer timeout and disable the window, stop the receiver and run this command on the server.
+The receiver sets libtorrent's peer block timeout to 12 seconds. A cold foreground audio read also raises the ordinary priority of at most two pieces from the next eight. Only foreground reads set download deadlines. `progress.json` records the active settings and counts of foreground readers, speculative readers, and requested and received blocks per pending piece. To compare with a 60-second peer timeout and disable the window, stop the receiver and run this command on the server.
 
 ```sh
 systemctl --user stop gtaonlinux-fetch.service
 "$STORE/kit/box.sh" /usr/bin/python3 /kit/receive.py --request-timeout 60 --audio-ahead-pieces 0
 ```
+
+A foreground client sending `X-Storage-Wait: 1` can receive a `503` heartbeat every 45 seconds while its piece is incomplete. `X-Storage-State: waiting` accompanies the verified torrent byte count, the physical piece index and its received block count in `X-Storage-Progress`, `X-Storage-Piece` and `X-Storage-Piece-Blocks`. A retry within 12 seconds preserves the original deadline. After that grace period the receiver removes an abandoned deadline on its next progress update. Speculative and legacy reads have a 180-second timeout. Disk and integrity errors return a plain `503`.
 
 To switch running Python workers to the Rust binary, restart the two workers after installing it. The mounted files stay available during the switch.
 

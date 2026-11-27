@@ -5,12 +5,55 @@ from pathlib import Path
 import socket
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from mount import Remote
+from mount import Remote, StorageStalled, TransferProgress
 
 
 class StorageWaitTest(unittest.TestCase):
+    def test_only_advancing_transfer_or_piece_counts_extend_a_wait(self):
+        now = [0]
+        renew = Mock()
+        def response(total, index, blocks):
+            fields = {"X-Storage-State": "waiting", "X-Storage-Progress": str(total),
+                      "X-Storage-Piece": str(index), "X-Storage-Piece-Blocks": str(blocks)}
+            return Mock(getheader=fields.get)
+        with patch("mount.time.monotonic", side_effect=lambda: now[0]):
+            transfer = TransferProgress()
+            self.assertFalse(transfer.observe(response("broken", 2, 1), renew))
+            self.assertTrue(transfer.observe(response(10, 2, 1), renew))
+            now[0] = 250
+            self.assertTrue(transfer.observe(response(10, 2, 2), renew))
+            now[0] = 500
+            self.assertTrue(transfer.observe(response(20, 2, 2), renew))
+            now[0] = 750
+            self.assertTrue(transfer.observe(response(20, 3, 0), renew))
+            self.assertTrue(transfer.observe(response(10, 2, 4), renew))
+            self.assertTrue(transfer.observe(response(20, 3, 0), renew))
+            self.assertEqual(renew.call_count, 3)
+            now[0] = 1080
+            with self.assertRaises(StorageStalled):
+                transfer.observe(response(20, 3, 0), renew)
+
+    def test_pending_responses_return_only_the_eventual_verified_range(self):
+        def reply(status, headers, data):
+            return Mock(status=status, getheader=headers.get, read=Mock(return_value=data))
+        waiting = {"X-Storage-State": "waiting", "X-Storage-Progress": "500"}
+        remote = Remote("/unused/pieces.sock")
+        conn = remote.local.http = Mock()
+        conn.getresponse.side_effect = [
+            reply(503, waiting, b""),
+            reply(503, {**waiting, "X-Storage-Progress": "700"}, b""),
+            reply(206, {"Content-Range": "bytes 0-3/4"}, b"data"),
+        ]
+        notify = Mock()
+        with patch("mount.time.sleep"):
+            data = remote.get("/file/5", 206, {"Range": "bytes=0-3", "X-Storage-Wait": "1"},
+                              "bytes 0-3/4", notify)
+        self.assertEqual(data, b"data")
+        notify.assert_called_once_with()
+        self.assertEqual(conn.request.call_count, 3)
+
     def test_finishes_failed_and_successful_reads_and_skips_cache_hits(self):
         with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as listener:
             remote = Remote(str(Path(tmp) / "pieces.sock"))

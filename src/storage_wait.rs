@@ -103,11 +103,19 @@ struct Request {
     pid: u32,
 }
 
-fn message(data: &[u8]) -> Option<(bool, Request)> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Event {
+    Begin,
+    End,
+    Progress,
+}
+
+fn message(data: &[u8]) -> Option<(Event, Request)> {
     let mut words = std::str::from_utf8(data).ok()?.split_ascii_whitespace();
-    let begin = match words.next()? {
-        "B" => true,
-        "E" => false,
+    let event = match words.next()? {
+        "B" => Event::Begin,
+        "E" => Event::End,
+        "P" => Event::Progress,
         _ => return None,
     };
     let id = words.next()?;
@@ -120,7 +128,7 @@ fn message(data: &[u8]) -> Option<(bool, Request)> {
         return None;
     }
     Some((
-        begin,
+        event,
         Request {
             id: id.to_owned(),
             pid,
@@ -128,23 +136,54 @@ fn message(data: &[u8]) -> Option<(bool, Request)> {
     ))
 }
 
+#[derive(Clone, Copy)]
+struct Wait {
+    since: Instant,
+    last_progress: Instant,
+}
+
+impl Wait {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            last_progress: now,
+        }
+    }
+
+    fn expired(self, now: Instant) -> bool {
+        now.duration_since(self.last_progress) >= MAX_WAIT
+    }
+}
+
 #[derive(Default)]
 struct Reads {
-    pending: HashMap<Request, Instant>,
+    pending: HashMap<Request, Wait>,
     // A completion can arrive before its begin. Keep completed IDs for this boot.
     done: HashSet<Request>,
 }
 
 impl Reads {
-    fn begin(&mut self, request: Request, now: Instant) {
-        if !self.done.contains(&request) {
-            self.pending.entry(request).or_insert(now);
+    // Only progress on an existing (PID, ID) pair renews an idle deadline.
+    fn event(&mut self, event: Event, request: Request, now: Instant) -> bool {
+        match event {
+            Event::Begin if !self.done.contains(&request) => {
+                self.pending
+                    .entry(request)
+                    .or_insert_with(|| Wait::new(now));
+            }
+            Event::End => {
+                self.pending.remove(&request);
+                self.done.insert(request);
+            }
+            Event::Progress => {
+                if let Some(wait) = self.pending.get_mut(&request) {
+                    wait.last_progress = now;
+                    return true;
+                }
+            }
+            Event::Begin => {}
         }
-    }
-
-    fn end(&mut self, request: Request) {
-        self.pending.remove(&request);
-        self.done.insert(request);
+        false
     }
 }
 
@@ -184,7 +223,7 @@ fn descends_from(mut pid: u32, leader: u32) -> bool {
 struct Freezer {
     group: PathBuf,
     control: File,
-    requested: Option<Instant>,
+    requested: Option<Wait>,
 }
 
 impl Freezer {
@@ -223,7 +262,7 @@ impl Freezer {
             return Ok(());
         }
         if pause {
-            self.requested = Some(now);
+            self.requested = Some(Wait::new(now));
         }
         // A FUSE reader may still be in D state: cgroup.events can report
         // frozen=0 even though a freeze was requested. Always cancel that request.
@@ -383,44 +422,56 @@ impl Boot<'_> {
             if n == data.len() {
                 continue;
             }
-            let Some((begin, request)) = message(&data[..n]) else {
+            let Some((event, request)) = message(&data[..n]) else {
                 continue;
             };
-            // Accept a known completion even if its reader has exited or moved.
-            let known = self.reads.pending.contains_key(&request);
-            if !known {
-                if game.freezer.is_none() {
-                    game.freezer = Freezer::for_reader(request.pid, game.child.id(), self.unit)?;
-                }
-                if !game
-                    .freezer
-                    .as_ref()
-                    .is_some_and(|f| f.contains(request.pid))
-                {
+            let verified = if let Some(mirror) = self.probe.reader_events(&request) {
+                // The independent reader already has its own completion handle.
+                // Its events can supply progress but cannot hold the game frozen.
+                mirror.event(event, request, now)
+            } else {
+                let known = self.reads.pending.contains_key(&request);
+                if event == Event::Progress && !known {
                     continue;
                 }
-            }
-            if begin {
-                self.reads.begin(request, now);
-            } else {
-                self.reads.end(request);
+                // Accept a known completion even if its reader has exited or moved.
+                if !known || event == Event::Progress {
+                    if game.freezer.is_none() {
+                        game.freezer =
+                            Freezer::for_reader(request.pid, game.child.id(), self.unit)?;
+                    }
+                    if !game
+                        .freezer
+                        .as_ref()
+                        .is_some_and(|f| f.contains(request.pid))
+                    {
+                        continue;
+                    }
+                }
+                self.reads.event(event, request, now)
+            };
+            if verified
+                && let Some(pause) = game.freezer.as_mut().and_then(|f| f.requested.as_mut())
+            {
+                if pause.last_progress == pause.since {
+                    writeln!(
+                        log,
+                        "[storage-wait] Verified storage progress received. The idle timeout has been extended."
+                    )?;
+                }
+                pause.last_progress = now;
             }
         }
         let Some(f) = &mut game.freezer else {
             return Ok(true);
         };
-        if f.requested
-            .is_some_and(|at| now.duration_since(at) >= MAX_WAIT)
-            || self
-                .reads
-                .pending
-                .values()
-                .any(|&at| now.duration_since(at) >= MAX_WAIT)
+        if f.requested.is_some_and(|wait| wait.expired(now))
+            || self.reads.pending.values().any(|wait| wait.expired(now))
         {
             f.set(false, now)?;
             writeln!(
                 log,
-                "[storage-wait] Storage wait reached 380 seconds. Game resumed with storage pauses off."
+                "[storage-wait] No verified storage progress for 380 seconds. Game resumed with storage pauses off."
             )?;
             return Ok(false);
         }
@@ -435,16 +486,14 @@ impl Boot<'_> {
             writeln!(
                 log,
                 "[storage-wait] All cold reads finished. Game scope resumed after {:.3} s.",
-                now.duration_since(start).as_secs_f64()
+                now.duration_since(start.since).as_secs_f64()
             )?;
         }
         if f.requested.is_none()
             && (mirrored
-                || self
-                    .reads
-                    .pending
-                    .iter()
-                    .any(|(r, &at)| now.duration_since(at) >= PAUSE_AFTER && f.contains(r.pid)))
+                || self.reads.pending.iter().any(|(r, wait)| {
+                    now.duration_since(wait.since) >= PAUSE_AFTER && f.contains(r.pid)
+                }))
         {
             f.set(true, now)?;
             writeln!(
@@ -683,8 +732,8 @@ mod tests {
                 .unwrap()
         }
         fn age(&mut self, duration: Duration) {
-            for start in self.boot.reads.pending.values_mut() {
-                *start = Instant::now() - duration;
+            for wait in self.boot.reads.pending.values_mut() {
+                *wait = Wait::new(Instant::now() - duration);
             }
         }
         fn state(&self) -> String {
@@ -740,6 +789,43 @@ mod tests {
         assert!(f.tick());
         assert_eq!(f.state(), "1");
         fs::write(&f.boot.capture, format!("{header}{row}\n")).unwrap();
+        assert!(!f.tick());
+        assert_eq!(f.state(), "0");
+    }
+
+    #[test]
+    fn progress_renews_only_an_active_read_and_its_freeze_until_storage_falls_silent() {
+        let mut f = Fixture::new();
+        f.send('P', "initial");
+        assert!(f.tick());
+        assert!(f.boot.reads.pending.is_empty());
+        assert_eq!(f.state(), "0");
+
+        f.send('B', "cold");
+        assert!(f.tick());
+        f.age(PAUSE_AFTER);
+        assert!(f.tick());
+        let before = Instant::now();
+        let old = Wait {
+            since: before - 2 * MAX_WAIT,
+            last_progress: before - MAX_WAIT + Duration::from_secs(1),
+        };
+        *f.boot.reads.pending.values_mut().next().unwrap() = old;
+        f.game.freezer.as_mut().unwrap().requested = Some(old);
+        f.send('P', "cold");
+        assert!(f.tick());
+        let read = f.boot.reads.pending.values().next().unwrap();
+        let pause = f.game.freezer.as_ref().unwrap().requested.unwrap();
+        assert_eq!(read.since, old.since);
+        assert_eq!(pause.since, old.since);
+        assert!(read.last_progress >= before && pause.last_progress >= before);
+        assert_eq!(f.state(), "1");
+
+        f.age(MAX_WAIT);
+        f.send('P', "other");
+        f.send('B', "cold"); // a duplicate begin is not progress
+        f.tx.send(format!("P cold {}", std::process::id()).as_bytes())
+            .unwrap();
         assert!(!f.tick());
         assert_eq!(f.state(), "0");
     }

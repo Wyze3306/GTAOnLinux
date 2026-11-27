@@ -31,6 +31,46 @@ class UnixHTTP(http.client.HTTPConnection):
         self.sock.connect(self.path)
 
 
+class StorageStalled(OSError):
+    pass
+
+
+class TransferProgress:
+    def __init__(self):
+        self.previous = None
+        self.updated = time.monotonic()
+
+    def observe(self, response, notify):
+        if response.getheader("X-Storage-State") != "waiting":
+            return False
+        numbers = []
+        for header in ("X-Storage-Progress", "X-Storage-Piece", "X-Storage-Piece-Blocks"):
+            value = response.getheader(header)
+            if value is None and header != "X-Storage-Progress":
+                numbers.append(-1)
+            elif value is not None and len(value) <= 20 and value.isascii() and value.isdecimal():
+                numbers.append(int(value))
+            else:
+                return False
+        downloaded, piece, blocks = numbers
+        now = time.monotonic()
+        if self.previous is not None:
+            last_bytes, last_piece, last_blocks = self.previous
+            if downloaded > last_bytes or piece > last_piece or (piece == last_piece and blocks > last_blocks):
+                self.updated = now
+                if notify is not None:
+                    notify()
+            downloaded = max(last_bytes, downloaded)
+            if piece == last_piece:
+                blocks = max(last_blocks, blocks)
+            elif piece < last_piece:
+                piece, blocks = last_piece, last_blocks
+        self.previous = downloaded, piece, blocks
+        if now - self.updated >= 330:
+            raise StorageStalled("The requested piece and the verified transfer have stopped progressing")
+        return True
+
+
 class Remote:
     def __init__(self, socket_path):
         self.socket_path = socket_path
@@ -45,7 +85,7 @@ class Remote:
         # game, a cache hit or a session without an observer needs no coordination.
         pid = getattr(self.local, "reader_pid", None)
         if not pid:
-            yield
+            yield None
             return
         request = f"{next(self.read_ids)} {pid}".encode("ascii")
         if not hasattr(self.local, "events"):
@@ -55,18 +95,27 @@ class Remote:
         try:
             events.sendto(b"B " + request, self.wait_path)
         except OSError:
-            yield
+            yield None
             return
+
+        def progress():
+            try:
+                events.sendto(b"P " + request, self.wait_path)
+            except OSError:
+                pass
+
         try:
-            yield
+            yield progress
         finally:
             try:
                 events.sendto(b"E " + request, self.wait_path)
             except OSError:
                 pass  # The observer may have exited after the first present.
 
-    def get(self, path, expected_status, headers=None, expected_range=None):
-        for attempt in range(2):
+    def get(self, path, expected_status, headers=None, expected_range=None, progress=None):
+        transfer = TransferProgress() if headers and headers.get("X-Storage-Wait") == "1" else None
+        failures = 0
+        while True:
             if not getattr(self.local, "http", None):
                 self.local.http = UnixHTTP(self.socket_path)
             connection = self.local.http
@@ -74,14 +123,19 @@ class Remote:
                 connection.request("GET", path, headers=headers or {})
                 response = connection.getresponse()
                 if response.status != expected_status:
+                    if response.status == 503 and transfer and transfer.observe(response, progress):
+                        response.read()
+                        time.sleep(0.5)
+                        continue
                     raise OSError(f"Storage returned HTTP {response.status}")
                 if expected_range is not None and response.getheader("Content-Range") != expected_range:
                     raise OSError("Storage returned a different byte range")
                 return response.read()
-            except (OSError, http.client.HTTPException):
+            except (OSError, http.client.HTTPException) as error:
                 connection.close()
                 self.local.http = None
-                if attempt:
+                failures += 1
+                if failures >= 2 or isinstance(error, StorageStalled):
                     raise
 
     @lru_cache(maxsize=16)
@@ -92,9 +146,13 @@ class Remote:
             stored = self.cache.get(key, end - start + 1)
             if stored is not None:
                 return stored
-        with self.cold_read():
-            data = self.get(f"/file/{index}", 206, {"Range": f"bytes={start}-{end}"},
-                            f"bytes {start}-{end}/{size}")
+        headers = {"Range": f"bytes={start}-{end}"}
+        if getattr(self.local, "reader_pid", None):
+            headers["X-Storage-Wait"] = "1"
+        else:
+            headers["X-Read-Ahead"] = "1"
+        with self.cold_read() as progress:
+            data = self.get(f"/file/{index}", 206, headers, f"bytes {start}-{end}/{size}", progress)
             if len(data) != end - start + 1:
                 raise OSError("Short read from storage")
             if self.cache:
@@ -188,15 +246,15 @@ class VerifiedMount(llfuse.Operations):
             raise llfuse.FUSEError(errno.EISDIR)
         self.sequence += 1
         pid = ctx.pid
-        if self.trace:
-            try:
-                arguments = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-                if (any(arg.endswith(b"/storage/warm.py") or arg.rsplit(b"/", 1)[-1] == b"gta-storage-warm"
-                        for arg in arguments) or
-                        (arguments[0].rsplit(b"/", 1)[-1] == b"rpf-headers" and b"warm" in arguments[1:2])):
-                    pid = None
-            except OSError:
-                pass
+        try:
+            arguments = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            program = arguments[0].rsplit(b"/", 1)[-1]
+            if (program == b"gta-storage-warm" or
+                    (program == b"rpf-headers" and arguments[1:2] == [b"warm"]) or
+                    any(arg.endswith(b"/storage/warm.py") for arg in arguments[1:2])):
+                pid = None
+        except OSError:
+            pass
         self.handles[self.sequence] = (inode, pid)
         return self.sequence
 
