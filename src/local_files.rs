@@ -125,8 +125,11 @@ pub struct LocalFiles {
 
 impl LocalFiles {
     /// Verify selected private copies once for this launcher invocation.
-    /// Pass a game-relative path for single-file commands such as shader builds.
-    pub fn load(cache_root: Option<&Path>, game_root: &Path, only: Option<&Path>) -> Self {
+    pub fn load(
+        cache_root: Option<&Path>,
+        game_root: &Path,
+        include: impl Fn(&Path) -> bool,
+    ) -> Self {
         let mut result = Self::default();
         let Some(root) = cache_root.and_then(|dir| dir.canonicalize().ok()) else {
             return result;
@@ -142,7 +145,7 @@ impl LocalFiles {
         };
         let game = root.join("Game");
         for (relative, digest) in manifest_entries(&text).into_values().flatten() {
-            if only.is_some_and(|name| name != relative) {
+            if !include(relative) {
                 continue;
             }
             let copy = Copy::verify(game.join(relative), &game_root.join(relative), digest);
@@ -224,7 +227,9 @@ mod tests {
         }
 
         fn load(&self, only: Option<&Path>) -> LocalFiles {
-            LocalFiles::load(Some(&self.cache), &self.origin, only)
+            LocalFiles::load(Some(&self.cache), &self.origin, |name| {
+                only.is_none_or(|wanted| name == wanted)
+            })
         }
     }
 
@@ -262,7 +267,11 @@ mod tests {
         let only = f.load(Some(Path::new("shaders.rpf")));
         assert_eq!(only.iter().count(), 1);
         assert!(only.get("nested/map.rpf").is_none());
-        assert!(LocalFiles::load(None, &f.origin, None).get(TITLE).is_none());
+        assert!(
+            LocalFiles::load(None, &f.origin, |_| true)
+                .get(TITLE)
+                .is_none()
+        );
     }
 
     #[test]

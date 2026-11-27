@@ -240,12 +240,22 @@ pub fn run(mode: Mode) -> Result<(), String> {
             return Err(format!("Game storage failed to start: {status}"));
         }
     }
-    let only = match mode {
-        Mode::Bind => Some(Path::new(TITLE)),
-        Mode::Shaders => Some(Path::new("shaders.rpf")),
-        Mode::Play { .. } => None,
-    };
-    let local = LocalFiles::load(paths.local_game_cache.as_deref(), &paths.game, only);
+    let local = LocalFiles::load(
+        paths.local_game_cache.as_deref(),
+        &paths.game,
+        |name| match mode {
+            Mode::Bind => {
+                name == Path::new(TITLE)
+                    || name == Path::new("MicrosoftGame.Config")
+                    || (name.components().count() == 1
+                        && name
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll")))
+            }
+            Mode::Shaders => name == Path::new("shaders.rpf"),
+            Mode::Play { .. } => true,
+        },
+    );
     let bindings: Vec<_> = local.iter().collect();
     if !matches!(mode, Mode::Shaders) && !bindings.iter().any(|(name, _)| *name == Path::new(TITLE))
     {
@@ -276,7 +286,7 @@ pub fn run(mode: Mode) -> Result<(), String> {
     }
     let prefix = paths.state.join("prefix");
     let saves = paths.state.join("saves");
-    for dir in [&prefix, &saves, &paths.cache] {
+    for dir in [&saves, &paths.cache] {
         make_dir(dir)?;
     }
     let lock = OpenOptions::new()
@@ -288,6 +298,8 @@ pub fn run(mode: Mode) -> Result<(), String> {
     lock.try_lock().map_err(|e| {
         format!("Cannot use this Wine prefix while another session has it open: {e}")
     })?;
+    crate::prefix::prepare(&paths.state, paths.wine_root.as_deref())
+        .map_err(|e| format!("Cannot initialize {}: {e}", prefix.display()))?;
     let run = run_dir(&paths.state)?;
     let output = run.join("output");
     make_dir(&output)?;

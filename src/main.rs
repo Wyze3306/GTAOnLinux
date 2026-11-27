@@ -5,6 +5,7 @@ mod launch;
 mod local_files;
 mod measure;
 mod paths;
+mod prefix;
 mod storage_wait;
 
 use std::{env, path::Path, process::ExitCode};

@@ -37,7 +37,9 @@ cache=/path/to/large-volume/gtaonlinux-shader-cache
 
 The optional `state` path defaults to `$XDG_DATA_HOME/gtaonlinux/state` or `~/.local/share/gtaonlinux/state`. Keep the Wine prefix on a Linux filesystem. The cache and game can use separate volumes. `GTAONLINUX_CONFIG` selects another configuration.
 
-On a PC with one physical GPU, `vulkan_icd` can select its system-installed Vulkan driver manifest. The runtime then opens hardware adapter 0 from that driver. The tested NVIDIA system uses `vulkan_icd=/usr/share/vulkan/icd.d/nvidia_icd.json`. For a portable Wine install, `wine_root` selects the directory containing `bin/wine` or `bin/wine64` and `bin/wineserver`. Use a separate `state` directory when comparing Wine versions so that each has its own prefix.
+On a PC with one physical GPU, `vulkan_icd` can select its system-installed Vulkan driver manifest. The runtime then opens hardware adapter 0 from that driver. The tested NVIDIA system uses `vulkan_icd=/usr/share/vulkan/icd.d/nvidia_icd.json`.
+
+For a portable Wine install, set `wine_root` to the directory containing `bin/wine` or `bin/wine64` and `bin/wineserver`. For GE-Proton11-12 this is its `files` directory. Use a separate `state` directory for each Wine version. On its first launch the game copies Proton's supplied default prefix and connects its Windows libraries to the runner inside the sandbox. This was tested with the title's real executable and DLLs in a fresh GE prefix.
 
 For a remote installation, `storage_start` can point to an executable you configure to run the storage start command. The launcher invokes it when the game executable is unavailable.
 
