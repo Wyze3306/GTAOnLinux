@@ -1,0 +1,27 @@
+[package]
+name = "gta-native-shaders"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+memchr = "2"
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+toml = "1"
+tracing = "0.1"
+victory-game = { path = "@UPSTREAM@/crates/victory-game" }
+victory-pipeline = { path = "@UPSTREAM@/crates/victory-pipeline" }
+victory-shader = { path = "@UPSTREAM@/crates/victory-shader" }
+
+[build-dependencies]
+blake3 = "1"
+
+[profile.dev]
+opt-level = 2
+debug = 0
+codegen-units = 32

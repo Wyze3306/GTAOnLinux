@@ -1,0 +1,52 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 2 ]; then
+    echo "Usage: build-native-shaders WORK_DIRECTORY INSTALL_DIRECTORY" >&2
+    exit 2
+fi
+
+project=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+revision=$(sed -n 's/^revision=//p' "$project/scripts/build-runtime")
+toolchain=$(sed -n 's/^toolchain=//p' "$project/scripts/build-runtime")
+test "${#revision}" -eq 40 && test -n "$toolchain"
+mkdir -p -- "$1" "$2"
+work=$(realpath -- "$1")
+install_dir=$(realpath -- "$2")
+stage="$work/native-shaders-$revision"
+mkdir -p -- "$stage"
+exec 9>"$stage/build.lock"
+flock 9
+
+checkout=${ANYXBOXX_SOURCE:-"$work/AnyXboxX-$revision"}
+if [ ! -d "$checkout" ] && [ -z "${ANYXBOXX_SOURCE:-}" ]; then
+    git init -q "$checkout"
+    git -C "$checkout" remote add origin https://github.com/LooperSalty/AnyXboxX.git
+fi
+if [ -z "${ANYXBOXX_SOURCE:-}" ] && ! git -C "$checkout" rev-parse --verify -q HEAD >/dev/null; then
+    git -C "$checkout" fetch --depth 1 origin "$revision"
+    git -C "$checkout" checkout --detach FETCH_HEAD
+fi
+if [ "$(git -C "$checkout" rev-parse HEAD)" != "$revision" ] ||
+   [ -n "$(git --no-optional-locks -C "$checkout" status --porcelain -- third_party/victory)" ]; then
+    echo "Expected an unchanged checkout of the build-runtime revision." >&2
+    exit 1
+fi
+
+upstream=$(realpath -- "$checkout/third_party/victory")
+python3 "$project/native-shaders/prepare.py" "$upstream" "$stage"
+export VICTORY_GPU_DIRECTORY="$upstream/crates/victory-gpu"
+export GTA_NATIVE_REVISION="$revision"
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$work/target-native-shaders-$revision"}
+profile=${GTA_NATIVE_BUILD_PROFILE:-release}
+case "$profile" in
+    release) output_profile=release ;;
+    dev) output_profile=debug ;;
+    *) echo "GTA_NATIVE_BUILD_PROFILE must be release or dev." >&2; exit 2 ;;
+esac
+cargo "+$toolchain" build --manifest-path "$stage/Cargo.toml" --locked --profile "$profile" --jobs 2
+output=$(mktemp "$install_dir/.gta-native-shaders.XXXXXXXX")
+trap 'rm -f -- "$output"' EXIT
+install -m 755 "$CARGO_TARGET_DIR/$output_profile/gta-native-shaders" "$output"
+mv -fT -- "$output" "$install_dir/gta-native-shaders"
+sha256sum -- "$install_dir/gta-native-shaders"
