@@ -24,12 +24,14 @@ const RUNTIME_FILES: &[&str] = &[
 pub enum Mode {
     Bind,
     Shaders,
+    WarmPipelines,
     Play {
         headless: bool,
         auto_start: bool,
         series_s: bool,
         nvidia_8gb: bool,
         wait_for_storage: bool,
+        record_pipelines: bool,
     },
 }
 
@@ -225,12 +227,12 @@ fn native_shaders(paths: &Paths, profile: &Path, archive: &Path) -> Result<(), S
 
 pub fn run(mode: Mode) -> Result<(), String> {
     let paths = Paths::load()?;
-    let first_file = if matches!(mode, Mode::Shaders) {
-        "shaders.rpf"
-    } else {
-        TITLE
+    let first_file = match mode {
+        Mode::Shaders => Some("shaders.rpf"),
+        Mode::Play { .. } | Mode::Bind => Some(TITLE),
+        Mode::WarmPipelines => None,
     };
-    if let Some(helper) = &paths.storage_start
+    if let (Some(helper), Some(first_file)) = (&paths.storage_start, first_file)
         && !paths.game.join(first_file).is_file()
     {
         let status = Command::new(helper)
@@ -253,16 +255,18 @@ pub fn run(mode: Mode) -> Result<(), String> {
                             .is_some_and(|ext| ext.eq_ignore_ascii_case("dll")))
             }
             Mode::Shaders => name == Path::new("shaders.rpf"),
+            Mode::WarmPipelines => false,
             Mode::Play { .. } => true,
         },
     );
     let bindings: Vec<_> = local.iter().collect();
-    if !matches!(mode, Mode::Shaders) && !bindings.iter().any(|(name, _)| *name == Path::new(TITLE))
+    if matches!(mode, Mode::Bind | Mode::Play { .. })
+        && !bindings.iter().any(|(name, _)| *name == Path::new(TITLE))
     {
         verify_title(&paths.game)?;
     }
     let archives: &[&str] = match mode {
-        Mode::Bind => &[],
+        Mode::Bind | Mode::WarmPipelines => &[],
         Mode::Shaders => &["shaders.rpf"],
         Mode::Play { .. } => &["levels.rpf", "shaders.rpf"],
     };
@@ -306,7 +310,7 @@ pub fn run(mode: Mode) -> Result<(), String> {
     println!("Session files: {}", run.display());
     let display = match mode {
         Mode::Play { headless, .. } => Some(Display::start(&run, headless, (1280, 720))?),
-        Mode::Shaders => Some(Display::start(&run, true, (320, 200))?),
+        Mode::Shaders | Mode::WarmPipelines => Some(Display::start(&run, true, (320, 200))?),
         Mode::Bind => None,
     };
     let audio = if matches!(mode, Mode::Play { .. }) {
@@ -333,7 +337,9 @@ pub fn run(mode: Mode) -> Result<(), String> {
         cmd.arg("--setenv").arg("VK_ICD_FILENAMES").arg(icd);
         set(&mut cmd, "VICTORY_D3D12_ADAPTER", "0");
     }
-    if matches!(mode, Mode::Shaders) {
+    if matches!(mode, Mode::WarmPipelines) {
+        cmd.args(["--dir", "/game"]);
+    } else if matches!(mode, Mode::Shaders) {
         cmd.args(["--dir", "/game"]);
         bind(&mut cmd, "--ro-bind", shader, "/game/shaders.rpf");
     } else {
@@ -414,6 +420,15 @@ pub fn run(mode: Mode) -> Result<(), String> {
         set(&mut cmd, "VICTORY_AUTO_A", "150");
         set(&mut cmd, "VICTORY_KEYS_FILE", r"Z:\run-output\input.txt");
     }
+    if matches!(
+        mode,
+        Mode::Play {
+            record_pipelines: true,
+            ..
+        }
+    ) {
+        set(&mut cmd, "VICTORY_PIPELINE_BOOK", "1");
+    }
     let series_s = matches!(mode, Mode::Play { series_s: true, .. });
     if series_s {
         // The internal upscaler runs without a desktop FidelityFX SDK installation.
@@ -453,7 +468,9 @@ pub fn run(mode: Mode) -> Result<(), String> {
         "wine"
     };
     cmd.args(["--chdir", "/engine", "--", wine, "/engine/victory.exe"]);
-    if matches!(mode, Mode::Shaders) {
+    if matches!(mode, Mode::WarmPipelines) {
+        cmd.args(["warm", "--used", "--jobs", "2"]);
+    } else if matches!(mode, Mode::Shaders) {
         cmd.args(["shaders", "--jobs", "2", r"Z:\game\shaders.rpf"]);
     } else {
         cmd.args(["run", r"Z:\game\game_scarlett_master.exe"]);
@@ -500,6 +517,17 @@ pub fn run(mode: Mode) -> Result<(), String> {
             "Runtime stopped with {result}. See {}.",
             logfile.display()
         ));
+    }
+    if matches!(mode, Mode::WarmPipelines) {
+        let log = File::open(&logfile).map_err(|e| e.to_string())?;
+        for line in BufReader::new(log).lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            if (line.contains(" pipelines known, ") && line.contains(" to make, "))
+                || (line.contains(" made in ") && line.contains(" have no host pipeline, "))
+            {
+                println!("{line}");
+            }
+        }
     }
     println!("Runtime exited. Log: {}", logfile.display());
     Ok(())

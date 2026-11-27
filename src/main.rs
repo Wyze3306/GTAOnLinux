@@ -13,13 +13,14 @@ use std::{env, path::Path, process::ExitCode};
 const HELP: &str = "\
 gtaonlinux bind
 gtaonlinux shaders
-gtaonlinux play [--series-s] [--nvidia-8gb] [--headless] [--auto-start] [--wait-for-storage]
+gtaonlinux warm-pipelines
+gtaonlinux play [--series-s] [--nvidia-8gb] [--headless] [--auto-start] [--wait-for-storage] [--record-pipelines]
 gtaonlinux snapshot <running-session-directory>
 gtaonlinux measure <frametime.csv> <first-present> <last-present>
 
 Configure the game, runtime and cache in ~/.config/gtaonlinux/paths.conf.
 Set GTAONLINUX_CONFIG to select a different configuration file.
-The inclusive present numbers start at 1 and must span whole capture intervals.";
+Present numbers start at 1. Summary-only captures require whole reporting intervals.";
 
 fn cli() -> Result<(), String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -42,12 +43,14 @@ fn cli() -> Result<(), String> {
         }
         Some("bind") if args.len() == 1 => launch::run(launch::Mode::Bind)?,
         Some("shaders") if args.len() == 1 => launch::run(launch::Mode::Shaders)?,
+        Some("warm-pipelines") if args.len() == 1 => launch::run(launch::Mode::WarmPipelines)?,
         Some("play") => {
             let mut headless = false;
             let mut auto_start = false;
             let mut series_s = false;
             let mut nvidia_8gb = false;
             let mut wait_for_storage = false;
+            let mut record_pipelines = false;
             for arg in &args[1..] {
                 match arg.to_str() {
                     Some("--headless") if !headless => headless = true,
@@ -55,6 +58,7 @@ fn cli() -> Result<(), String> {
                     Some("--series-s") if !series_s => series_s = true,
                     Some("--nvidia-8gb") if !nvidia_8gb => nvidia_8gb = true,
                     Some("--wait-for-storage") if !wait_for_storage => wait_for_storage = true,
+                    Some("--record-pipelines") if !record_pipelines => record_pipelines = true,
                     _ => return Err(format!("Unexpected play option {arg:?}.\n{HELP}")),
                 }
             }
@@ -64,6 +68,7 @@ fn cli() -> Result<(), String> {
                 series_s,
                 nvidia_8gb,
                 wait_for_storage,
+                record_pipelines,
             })?;
         }
         _ => return Err(HELP.into()),
