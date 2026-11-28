@@ -261,6 +261,34 @@ class PersistentPageTest(unittest.TestCase):
             self.assertEqual(cache.bytes, 2 * (32 + page))
             remote.get.assert_not_called()
 
+    def test_scattered_table_probe_fetches_exact_bytes_and_survives_remount(self):
+        page = RpfHeaders.PAGE
+        start = BLOCK_SIZE + 10 * page
+        count = 6 * page
+        size = 3 * BLOCK_SIZE
+        data = (b"terrain" * (count // 7 + 1))[:count]
+        with tempfile.TemporaryDirectory() as tmp:
+            remote = self.mount(tmp)
+            remote.get = Mock(return_value=data)
+            bounds = f"{start}-{start + count - 1}"
+            try:
+                self.assertEqual(remote.header(8, start, start + count, size), data)
+                self.assertIsNone(remote.header(8, start + count, start + count + 9 * page, size))
+                remote.get.assert_called_once_with(
+                    "/file/8", 206, {"Range": f"bytes={bounds}", "X-Read-Ahead": "1"},
+                    f"bytes {bounds}/{size}", None,
+                )
+            finally:
+                remote.cache.owner.close()
+
+            remote = self.mount(tmp)
+            remote.get = Mock(side_effect=AssertionError("unexpected network read"))
+            try:
+                self.assertEqual(remote.header(8, start + 3, start + count, size), data[3:])
+                remote.get.assert_not_called()
+            finally:
+                remote.cache.owner.close()
+
     def test_other_torrents_miss_and_corrupt_pages_require_a_verified_replacement(self):
         page = RpfHeaders.PAGE
         expected = b"v" * page

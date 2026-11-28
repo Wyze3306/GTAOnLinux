@@ -45,7 +45,7 @@ TRANSPORT_RETRY_SECONDS = 360
 
 
 class RpfHeaders:
-    """Keep verified archive pages and TTDB headers in bounded RAM."""
+    """Keep verified archive and TTDB pages in bounded RAM."""
 
     PAGE = 4096
     SPAN = 8 * PAGE
@@ -90,10 +90,14 @@ class RpfHeaders:
     def narrow(self, index, start, end):
         if self.table_header(index, start, end):
             return True
-        # The engine probes aligned records during archive initialization.
-        # FUSE rounds the observed probes to one through four pages.
-        return (index in self.scatter and start >= 0 and start % self.PAGE == 0
-                and 0 < end - start <= 4 * self.PAGE
+        # The game probes short records spread across the archives and tables.
+        if index in self.tables:
+            limit = self.SPAN
+        elif index in self.scatter:
+            limit = 4 * self.PAGE
+        else:
+            return False
+        return (start >= 0 and start % self.PAGE == 0 and 0 < end - start <= limit
                 and start // BLOCK_SIZE == (end - 1) // BLOCK_SIZE)
 
     def remember_pages(self, index, start, data, size, disk=None):
@@ -114,9 +118,9 @@ class RpfHeaders:
     def read(self, index, start, end, disk=None, size=0):
         if not 0 < end - start <= self.SPAN:
             return None
-        if index not in self.archives and not self.table_header(index, start, end):
+        if index not in self.archives and index not in self.tables:
             return None
-        persistent = disk is not None and (index in self.scatter or self.table_header(index, start, end))
+        persistent = disk is not None and (index in self.scatter or index in self.tables)
         chunks = []
         for pos in range(start // self.PAGE * self.PAGE, end, self.PAGE):
             key = (index, pos)

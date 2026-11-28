@@ -71,4 +71,6 @@ On 28 November the dedicated receiver had verified all 109 selected files (224,0
 
 The receiver now publishes a resume snapshot only after libtorrent confirms the disk cache flush. A local test delayed that confirmation, verified that no checkpoint was published yet, then killed the receiver after publication. The restarted receiver served the exact 502-byte tail of a fixture with a piece shared by a selected and an excluded file. The full 24-test storage suite passed with Debian's libtorrent 2.0.11-1.
 
+The story loading trace through 10:52:53 contained 3,261 small aligned first reads of individual TTDB cache blocks beyond the table headers. Their exact ranges totaled 29,315,072 bytes. With cold one-MiB blocks those first reads would request up to 3,419,406,336 bytes. The revised projection uses the exact verified ranges for those reads. Six real table ranges from the trace, totaling 53,248 bytes, matched independent server reads by SHA-256. An isolated test replayed a six-page terrain probe, remounted and read the same verified pages from disk with no server request. The active game kept its original mount.
+
 The 16.667 ms setting was accepted by the title's clock. No gameplay frame rate was recorded in these runs.
