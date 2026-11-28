@@ -333,15 +333,75 @@ class ProjectionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             work = root / "data"
+            work.mkdir()
             status = root / "status"
             status.mkdir()
             first = bytes(range(251)) * 187
             second = bytes(reversed(range(251))) * 250
+            excluded = b"outside" * 4000
             metadata = root / "fixture.torrent"
-            metadata.write_bytes(make_torrent(work, [("fixture/Game/first.bin", first),
-                                                    ("fixture/Game/audio.rpf", second),
-                                                    ("fixture/Other/discard.txt", b"outside")]))
-            command = [sys.executable, str(Path(__file__).with_name("receive.py")),
+            metadata.write_bytes(make_torrent(root / "seed", [("fixture/Game/first.bin", first),
+                                                              ("fixture/Game/audio.rpf", second),
+                                                              ("fixture/Other/discard.txt", excluded)]))
+            fixture_data = root / "input.bin"
+            fixture_data.write_bytes(first + second + excluded)
+            # Feed only selected pieces into the real receiver session without peers.
+            # The last Game piece stores its excluded suffix in the native part file.
+            inject = """
+from pathlib import Path
+import runpy
+import sys
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+import libtorrent as lt
+
+fixture = Path(sys.argv[1]).read_bytes()
+status = Path(sys.argv[2])
+real_add = lt.session.add_torrent
+real_pop = lt.session.pop_alerts
+real_flush = lt.torrent_handle.flush_cache
+flush_pending = None
+
+def add_pieces(session, params):
+    handle = real_add(session, params)
+    deadline = time.monotonic() + 5
+    while handle.status().state != lt.torrent_status.downloading:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Fixture torrent did not reach the downloading state")
+        time.sleep(.01)
+    size = params.ti.piece_length()
+    for index, priority in enumerate(params.piece_priorities):
+        if priority:
+            handle.add_piece(index, fixture[index * size:(index + 1) * size], 0)
+    return handle
+
+def gate_flush(handle):
+    global flush_pending
+    flush_pending = handle
+
+def poll_alerts(session):
+    global flush_pending
+    if flush_pending is not None:
+        if (status / "flush-allowed").exists():
+            real_flush(flush_pending)
+            flush_pending = None
+        else:
+            (status / "flush-requested").touch()
+    return real_pop(session)
+
+if not (status / "resume.bin").exists():
+    lt.session.add_torrent = add_pieces
+    lt.session.pop_alerts = poll_alerts
+    lt.torrent_handle.flush_cache = gate_flush
+sys.argv = sys.argv[3:]
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+# The fixture only writes a few KiB and can use a small temporary filesystem.
+with patch("shutil.disk_usage", return_value=SimpleNamespace(free=64 << 30)):
+    runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+            command = [sys.executable, "-c", inject, str(fixture_data), str(status),
+                       str(Path(__file__).with_name("receive.py")),
                        "--work", str(work), "--status", str(status), "--metainfo", str(metadata)]
             for attempt in range(2):
                 previous_checkpoint = None
@@ -355,14 +415,18 @@ class ProjectionTest(unittest.TestCase):
                     previous_checkpoint = (status / "resume.bin").stat().st_mtime_ns
                     (status / "progress.json").unlink()
                 with (root / "receiver.log").open("w+") as log:
-                    trial = ["--request-timeout", "60", "--audio-ahead-pieces", "0"] if attempt else []
-                    process = subprocess.Popen(command + trial, stdout=log, stderr=log)
+                    options = ["--request-timeout", "60", "--audio-ahead-pieces", "0"] if attempt else []
+                    process = subprocess.Popen(command + options, stdout=log, stderr=log)
                     try:
+                        flush_allowed = status / "flush-allowed"
                         for _ in range(150):
                             progress = status / "progress.json"
                             if process.poll() is not None:
                                 log.seek(0)
                                 self.fail(log.read())
+                            if not attempt and not flush_allowed.exists() and (status / "flush-requested").exists():
+                                self.assertFalse((status / "resume.bin").exists())
+                                flush_allowed.touch()
                             if (progress.exists() and json.loads(progress.read_text())["complete"]
                                     and (status / "resume.bin").exists()):
                                 # The pause must already have reached libtorrent.
@@ -380,6 +444,8 @@ class ProjectionTest(unittest.TestCase):
                         self.assertEqual(report["audio_ahead_pieces"], 0 if attempt else (512 << 20) // 16384)
                         if not attempt:
                             self.assertEqual(report["audio_window"]["slots"], 6)
+                            self.assertTrue(flush_allowed.exists())
+                        self.assertFalse((work / "fixture/Other/discard.txt").exists())
                         if attempt:
                             info = lt.torrent_info(str(metadata))
                             fs = info.files()
@@ -404,13 +470,26 @@ class ProjectionTest(unittest.TestCase):
                             response = connection.getresponse()
                             self.assertEqual(response.status, 206)
                             self.assertEqual(response.read(), second[1700:20001])
+                            tail = len(second) - 502
+                            connection.request("GET", f"/file/{names['audio.rpf']}",
+                                               headers={"Range": f"bytes={tail}-{len(second) - 1}"})
+                            response = connection.getresponse()
+                            self.assertEqual(response.status, 206)
+                            self.assertEqual(response.read(), second[tail:])
                     finally:
-                        process.terminate()
+                        # Restart from the on-disk checkpoint without a graceful flush.
+                        if attempt:
+                            process.terminate()
+                        else:
+                            process.kill()
                         try:
                             process.wait(timeout=10)
                         except subprocess.TimeoutExpired:
                             process.kill()
                             process.wait()
+                    if attempt:
+                        log.seek(0)
+                        self.assertEqual(process.returncode, 0, log.read())
 
 
 if __name__ == "__main__":

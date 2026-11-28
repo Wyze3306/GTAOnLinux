@@ -83,7 +83,7 @@ ssh "$SERVER" 'systemctl --user stop gtaonlinux-levels-index.service 2>/dev/null
 ssh "$SERVER" 'systemctl --user stop gtaonlinux-fetch.service'
 ```
 
-Once every selected file is verified, the receiver pauses the torrent and saves its checkpoint. BitTorrent peer payload uploads stay disabled. The private SSH socket continues to serve verified reads from disk until the receiver stops.
+Once every selected file is verified, the receiver pauses the torrent and saves its checkpoint. It publishes each resume snapshot after libtorrent acknowledges the disk cache flush. This preserves the part-file index for verified pieces shared by the game and excluded files. BitTorrent peer payload uploads stay disabled. The private SSH socket continues to serve verified reads from disk until the receiver stops.
 
 ## Optional aligned archive headers
 

@@ -82,7 +82,9 @@ settings = {
     'unchoke_slots_limit': 0, 'allowed_fast_set_size': 0,
     'connections_limit': 100, 'download_rate_limit': 48 * 1024**2,
     'request_timeout': options.request_timeout,
-    'alert_mask': int(lt.alert.category_t.error_notification | lt.alert.category_t.storage_notification |
+    # Manual read, resume and flush replies are always posted. Excluding
+    # storage notifications keeps the automatic finish flush out of this queue.
+    'alert_mask': int(lt.alert.category_t.error_notification |
                       lt.alert.category_t.status_notification | lt.alert.category_t.piece_progress_notification),
     'aio_threads': 3, 'enable_dht': not metainfo.priv(),
     'apply_ip_filter_to_trackers': True,
@@ -111,13 +113,35 @@ def atomic(path, data):
     tmp.write_bytes(data)
     os.replace(tmp, path)
 
+checkpoint_pending = False
+checkpoint_again = False
+checkpoint_data = None
+
+def request_checkpoint():
+    global checkpoint_pending, checkpoint_again
+    if checkpoint_pending:
+        checkpoint_again = True
+    else:
+        checkpoint_pending = True
+        handle.save_resume_data()
+
 def alerts():
+    global checkpoint_pending, checkpoint_again, checkpoint_data
     for alert in session.pop_alerts():
         reader.accept(alert)
         if isinstance(alert, lt.save_resume_data_alert):
-            atomic(resume, lt.write_resume_data_buf(alert.params))
-        if isinstance(alert, (lt.file_error_alert, lt.torrent_error_alert)):
+            # Snapshot first. Pieces may finish concurrently with a flush.
+            checkpoint_data = lt.write_resume_data_buf(alert.params)
+            handle.flush_cache()
+        elif isinstance(alert, lt.cache_flushed_alert) and checkpoint_data is not None:
+            atomic(resume, checkpoint_data)
+            checkpoint_data = None
+            checkpoint_pending = False
+        elif isinstance(alert, (lt.save_resume_data_failed_alert, lt.file_error_alert, lt.torrent_error_alert)):
             raise RuntimeError(alert.message())
+    if checkpoint_again and not checkpoint_pending:
+        checkpoint_again = False
+        request_checkpoint()
 
 next_checkpoint = time.monotonic() + 30
 complete = False
@@ -153,20 +177,20 @@ while not stopping:
         raise RuntimeError(status.errc.message())
     if complete and not transfer_paused:
         handle.pause()
-        handle.save_resume_data()
+        request_checkpoint()
         transfer_paused = True
     if not complete and shutil.disk_usage(work).free < 32 * 1024**3:
         raise OSError('Insufficient free space on the dedicated server')
-    if time.monotonic() >= next_checkpoint:
-        handle.save_resume_data()
+    if not transfer_paused and time.monotonic() >= next_checkpoint:
+        request_checkpoint()
         next_checkpoint = time.monotonic() + 45
 reader.close()
 handle.pause()
-handle.save_resume_data()
-for _ in range(60):
-    if session.wait_for_alert(300):
-        for alert in session.pop_alerts():
-            if isinstance(alert, lt.save_resume_data_alert):
-                atomic(resume, lt.write_resume_data_buf(alert.params))
-                print('Selected files verified' if complete else 'Transfer paused', flush=True)
-                raise SystemExit(0)
+request_checkpoint()
+checkpoint_deadline = time.monotonic() + 18
+while checkpoint_pending and time.monotonic() < checkpoint_deadline:
+    session.wait_for_alert(300)
+    alerts()
+if checkpoint_pending:
+    raise RuntimeError('Timed out waiting for the final storage checkpoint')
+print('Selected files verified' if complete else 'Transfer paused', flush=True)
